@@ -1,6 +1,6 @@
-// Native Orca TSX components sidebar panel for Agent Auto-Recover.
-// Supports bilingual UI (Simplified Chinese & English) with auto-detection from
-// Orca's locale (`env.locale`) and one-click language switching in the header.
+// Compact incident-only sidebar panel for Agent Auto-Recover.
+// Hides healthy sessions completely and focuses on 4 essentials per incident:
+// 1) Which session errored, 2) How many times, 3) Whether Recover intervened, 4) Outcome.
 
 import {
   atom,
@@ -18,7 +18,6 @@ import {
   read,
   RelativeTime,
   Row,
-  Separator,
   set,
   Spinner,
   Stack,
@@ -29,7 +28,6 @@ import {
 import {
   formatAgentDisplay,
   formatReason,
-  formatStatusBadge,
   resolveLang,
   t,
   type ResolvedLang
@@ -110,12 +108,12 @@ async function triggerHandoff(sessionKey: string, mode: 'fresh' | 'fallback'): P
   }
 }
 
-async function resetSession(sessionKey: string, lang: ResolvedLang): Promise<void> {
+async function dismissSession(sessionKey: string, lang: ResolvedLang): Promise<void> {
   set(busyAtom, true)
   try {
     const snap = await plugin.request('recover.resetSession', { sessionKey })
     set(snapshotAtom, snap)
-    set(bannerAtom, t(lang).bannerResetSession)
+    set(bannerAtom, t(lang).bannerCleared)
   } catch (e) {
     set(bannerAtom, e instanceof Error ? e.message : String(e))
   } finally {
@@ -123,12 +121,12 @@ async function resetSession(sessionKey: string, lang: ResolvedLang): Promise<voi
   }
 }
 
-async function resetAll(lang: ResolvedLang): Promise<void> {
+async function clearAll(lang: ResolvedLang): Promise<void> {
   set(busyAtom, true)
   try {
     const snap = await plugin.request('recover.resetAll', {})
     set(snapshotAtom, snap)
-    set(bannerAtom, t(lang).bannerResetAll)
+    set(bannerAtom, t(lang).bannerClearedAll)
   } catch (e) {
     set(bannerAtom, e instanceof Error ? e.message : String(e))
   } finally {
@@ -145,7 +143,19 @@ export function setup(ctx: PanelContext): void {
   void refreshSnapshot(false)
 }
 
-function SessionCard(props: {
+function isIncidentSession(s: SessionTrackView): boolean {
+  return (
+    s.errorCount > 0 ||
+    Boolean(s.recoveryOutcome) ||
+    Boolean(s.lastReason) ||
+    s.status === 'retrying' ||
+    s.status === 'fresh_restarted' ||
+    s.status === 'handed_off' ||
+    s.status === 'tripped'
+  )
+}
+
+function IncidentCard(props: {
   session: SessionTrackView
   maxFilterRetries: number
   maxApiRetries: number
@@ -154,18 +164,17 @@ function SessionCard(props: {
 }) {
   const { session, maxFilterRetries, maxApiRetries, busy, lang } = props
   const copy = t(lang)
-  const badge = formatStatusBadge(session.status, lang)
+  const badge = copy.outcomeBadge(session.recoveryOutcome, session.handoffTargetLabel)
   const agentName = formatAgentDisplay(session.agent)
-  const retryText = copy.retryStats(
-    session.filterRetries,
-    maxFilterRetries,
-    session.apiRetries,
-    maxApiRetries,
-    session.freshRestartUsed
-  )
+  const cardTitle = session.workspaceName
+    ? `${session.title} · ${session.workspaceName}`
+    : session.title
+  const errorCount = Math.max(1, session.errorCount || 0)
+  const isActiveProblem =
+    session.recoveryOutcome === 'recovering' || session.recoveryOutcome === 'tripped'
 
   return (
-    <Card title={session.title}>
+    <Card title={cardTitle}>
       <Stack gap="xs">
         <Row justify="between" align="center">
           <Row gap="xs" align="center">
@@ -179,47 +188,26 @@ function SessionCard(props: {
           ) : null}
         </Row>
 
-        {session.workspaceName ? (
-          <Text size="xs" muted>
-            {session.workspaceName} · {retryText}
-          </Text>
-        ) : (
-          <Text size="xs" muted>
-            {retryText}
-          </Text>
-        )}
+        <Text size="xs" tone={session.recoveryOutcome === 'tripped' ? 'danger' : 'warning'}>
+          {copy.errorLine(errorCount, formatReason(session.lastReason, lang))}
+        </Text>
 
-        {session.lastReason ? (
-          <Text size="xs" tone={session.status === 'tripped' ? 'danger' : 'warning'}>
-            {copy.lastTriggerPrefix}
-            {formatReason(session.lastReason, lang)}
-          </Text>
-        ) : session.lastSnippet ? (
-          <Text size="xs" muted>
-            {session.lastSnippet}
-          </Text>
-        ) : null}
+        <Text size="xs" muted>
+          {copy.outcomeDetail(session, maxFilterRetries, maxApiRetries)}
+        </Text>
 
         <Row gap="xs" justify="end">
-          <Button
-            size="xs"
-            variant="ghost"
-            disabled={busy}
-            onPress={() => toggleMute(session.key, !session.muted)}
-          >
-            {session.muted ? copy.btnUnmute : copy.btnMute}
-          </Button>
-          {session.status !== 'healthy' && session.status !== 'muted' ? (
+          {isActiveProblem || session.muted ? (
             <Button
               size="xs"
               variant="ghost"
               disabled={busy}
-              onPress={() => resetSession(session.key, lang)}
+              onPress={() => toggleMute(session.key, !session.muted)}
             >
-              {copy.btnReset}
+              {session.muted ? copy.btnUnmute : copy.btnMute}
             </Button>
           ) : null}
-          {session.workspaceId ? (
+          {isActiveProblem && session.workspaceId ? (
             <Button
               size="xs"
               variant="outline"
@@ -230,6 +218,14 @@ function SessionCard(props: {
               {copy.btnHandoff}
             </Button>
           ) : null}
+          <Button
+            size="xs"
+            variant="ghost"
+            disabled={busy}
+            onPress={() => dismissSession(session.key, lang)}
+          >
+            {copy.btnDismiss}
+          </Button>
         </Row>
       </Stack>
     </Card>
@@ -277,7 +273,7 @@ export default function Panel() {
   if (!snap) {
     if (banner) {
       return (
-        <Stack gap="md">
+        <Stack gap="sm">
           <Heading level={2}>{copy.appTitle}</Heading>
           <Card>
             <Text size="xs" tone="danger">
@@ -288,29 +284,21 @@ export default function Panel() {
       )
     }
     return (
-      <Stack gap="md" align="center">
+      <Stack gap="sm" align="center">
         <Spinner label={copy.loading} />
       </Stack>
     )
   }
 
   const nextLang: LanguagePref = lang === 'zh' ? 'en' : 'zh'
-  const trippedCount = snap.sessions.filter((s) => s.status === 'tripped').length
-  const chainText = snap.fallbackChain.map((item) => item.label).join(' → ')
-
-  const attentionSessions = snap.sessions.filter(
-    (s) =>
-      s.status === 'tripped' ||
-      s.status === 'retrying' ||
-      s.status === 'fresh_restarted' ||
-      s.status === 'handed_off'
-  )
-  const quietSessions = snap.sessions.filter(
-    (s) => s.status === 'healthy' || s.status === 'muted'
-  )
+  const shortChain = snap.fallbackChain
+    .map((item) => item.label.split(' ')[0] || formatAgentDisplay(item.agent))
+    .join('→')
+  const incidents = snap.sessions.filter(isIncidentSession)
+  const trippedCount = incidents.filter((s) => s.recoveryOutcome === 'tripped').length
 
   return (
-    <Stack gap="md">
+    <Stack gap="sm">
       <Row justify="between" align="center">
         <Row gap="xs" align="center">
           <Heading level={2}>{copy.appTitle}</Heading>
@@ -336,96 +324,62 @@ export default function Panel() {
             disabled={busy}
             onPress={() => refreshSnapshot(true)}
           />
+          <Switch
+            label={copy.masterSwitchLabel}
+            checked={snap.enabled}
+            disabled={busy}
+            onChange={setEnabled}
+          />
         </Row>
       </Row>
 
-      <Text size="xs" muted>
-        {copy.subtitle}
-      </Text>
-
       <Row justify="between" align="center">
-        <Switch
-          label={copy.masterSwitch}
-          checked={snap.enabled}
-          disabled={busy}
-          onChange={setEnabled}
-        />
+        <Text size="xs" muted>
+          {copy.policyCompact(
+            snap.maxFilterRetries,
+            snap.maxApiRetries,
+            snap.escalateMode,
+            shortChain
+          )}
+        </Text>
         {trippedCount > 0 ? (
-          <Button size="xs" variant="ghost" disabled={busy} onPress={() => resetAll(lang)}>
-            {copy.resetAllBtn(trippedCount)}
+          <Button size="xs" variant="ghost" disabled={busy} onPress={() => clearAll(lang)}>
+            {copy.resetTrippedBtn(trippedCount)}
+          </Button>
+        ) : incidents.length > 0 ? (
+          <Button size="xs" variant="ghost" disabled={busy} onPress={() => clearAll(lang)}>
+            {copy.clearAllBtn}
           </Button>
         ) : null}
       </Row>
 
-      <Card title={copy.policyCardTitle}>
-        <Stack gap="xs">
-          <Text size="xs">{copy.policyStep1(snap.maxFilterRetries, snap.maxApiRetries)}</Text>
-          <Text size="xs">{copy.policyStep2(snap.escalateMode)}</Text>
-          <Text size="xs" muted>
-            {copy.policyStep3(chainText)}
-          </Text>
-        </Stack>
-      </Card>
-
       {banner ? (
-        <Card>
-          <Text size="xs" tone={snap.error ? 'danger' : 'accent'}>
-            {banner}
-          </Text>
-        </Card>
+        <Text size="xs" tone={snap.error ? 'danger' : 'accent'}>
+          {banner}
+        </Text>
       ) : null}
 
-      {snap.sessions.length === 0 ? (
+      {incidents.length === 0 ? (
         <EmptyState icon="zap" title={copy.emptyTitle} description={copy.emptyDesc} />
       ) : (
-        <Stack gap="sm">
-          {attentionSessions.length > 0 ? (
-            <Stack gap="xs">
-              <Text size="xs" muted>
-                {copy.attentionSectionTitle(attentionSessions.length)}
-              </Text>
-              {attentionSessions.map((session) => (
-                <SessionCard
-                  key={session.key}
-                  session={session}
-                  maxFilterRetries={snap.maxFilterRetries}
-                  maxApiRetries={snap.maxApiRetries}
-                  busy={busy}
-                  lang={lang}
-                />
-              ))}
-            </Stack>
-          ) : null}
-
-          {quietSessions.length > 0 ? (
-            <Collapsible
-              title={copy.watchingSectionTitle(quietSessions.length)}
-              defaultOpen={attentionSessions.length === 0}
-            >
-              <Stack gap="xs">
-                {quietSessions.slice(0, 6).map((session) => (
-                  <SessionCard
-                    key={session.key}
-                    session={session}
-                    maxFilterRetries={snap.maxFilterRetries}
-                    maxApiRetries={snap.maxApiRetries}
-                    busy={busy}
-                    lang={lang}
-                  />
-                ))}
-              </Stack>
-            </Collapsible>
-          ) : null}
+        <Stack gap="xs">
+          <Text size="xs" muted>
+            {copy.incidentsHeader(incidents.length)}
+          </Text>
+          {incidents.map((session) => (
+            <IncidentCard
+              key={session.key}
+              session={session}
+              maxFilterRetries={snap.maxFilterRetries}
+              maxApiRetries={snap.maxApiRetries}
+              busy={busy}
+              lang={lang}
+            />
+          ))}
         </Stack>
       )}
 
-      <Separator />
-
       <HistorySection history={snap.history} lang={lang} />
-
-      <Text muted size="xs">
-        {copy.footerNote}
-      </Text>
     </Stack>
   )
 }

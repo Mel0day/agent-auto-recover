@@ -14,6 +14,15 @@ export type SessionHealthStatus =
   | 'tripped'
   | 'muted'
 
+export type RecoveryOutcome =
+  | 'recovering'
+  | 'recovered'
+  | 'fresh_restarted'
+  | 'handed_off'
+  | 'tripped'
+  | 'yielded_quota'
+  | 'ignored'
+
 export interface FallbackTarget {
   /** Raw entry string such as "antigravity", "kimi", or "claude:deepseek-v4-pro" */
   raw: string
@@ -36,6 +45,10 @@ export interface SessionTrackView {
   apiRetries: number
   freshRestartUsed: boolean
   handoffCount: number
+  errorCount: number
+  intervened: boolean
+  recoveryOutcome?: RecoveryOutcome
+  handoffTargetLabel?: string
   lastCategory?: FailureCategory
   lastReason?: string
   lastSnippet?: string

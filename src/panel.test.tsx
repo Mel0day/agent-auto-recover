@@ -1,4 +1,4 @@
-// Panel UI tests using Orca's native component test harness (covers EN & ZH i18n).
+// Panel UI tests for compact incident-only layout, healthy-session hiding, and EN/ZH i18n.
 import { assert, mockHost, mount, test } from 'orca/testing'
 import type { AutoRecoverSnapshot } from './protocol'
 import * as panel from './panel'
@@ -22,6 +22,22 @@ function makeSnapshot(overrides: Partial<AutoRecoverSnapshot> = {}): AutoRecover
     maxApiRetries: 3,
     sessions: [
       {
+        key: 'sess-healthy',
+        sessionId: 'sess-healthy',
+        workspaceId: 'ws-1',
+        workspaceName: 'sec-env',
+        agent: 'antigravity',
+        title: 'Normal Healthy Chat',
+        status: 'healthy',
+        muted: false,
+        filterRetries: 0,
+        apiRetries: 0,
+        freshRestartUsed: false,
+        handoffCount: 0,
+        errorCount: 0,
+        intervened: false
+      },
+      {
         key: 'sess-1',
         sessionId: 'sess-1',
         workspaceId: 'ws-1',
@@ -34,6 +50,9 @@ function makeSnapshot(overrides: Partial<AutoRecoverSnapshot> = {}): AutoRecover
         apiRetries: 0,
         freshRestartUsed: false,
         handoffCount: 0,
+        errorCount: 2,
+        intervened: true,
+        recoveryOutcome: 'recovering',
         lastCategory: 'safety_filter',
         lastReason: 'gemini_safety_filter',
         lastActionAt: Date.now() - 10_000
@@ -45,7 +64,7 @@ function makeSnapshot(overrides: Partial<AutoRecoverSnapshot> = {}): AutoRecover
   }
 }
 
-test('renders EN & ZH UI, switches language, triggers manual handoff, and handles updates', async () => {
+test('hides healthy sessions, shows compact incident details in EN & ZH, and switches language', async () => {
   let current = makeSnapshot({ language: 'en' })
   const host = mockHost({
     requests: {
@@ -57,7 +76,16 @@ test('renders EN & ZH UI, switches language, triggers manual handoff, and handle
       'recover.manualHandoff': ({ sessionKey }) => {
         current = makeSnapshot({
           language: current.language,
-          sessions: [{ ...current.sessions[0], status: 'handed_off', handoffCount: 1 }]
+          sessions: [
+            current.sessions[0],
+            {
+              ...current.sessions[1],
+              status: 'handed_off',
+              handoffCount: 1,
+              recoveryOutcome: 'handed_off',
+              handoffTargetLabel: 'Kimi'
+            }
+          ]
         })
         return {
           ok: true,
@@ -65,10 +93,10 @@ test('renders EN & ZH UI, switches language, triggers manual handoff, and handle
           snapshot: current
         }
       },
-      'recover.toggleMute': ({ muted }) => {
+      'recover.resetSession': () => {
         current = makeSnapshot({
           language: current.language,
-          sessions: [{ ...current.sessions[0], muted, status: muted ? 'muted' : 'retrying' }]
+          sessions: [current.sessions[0]]
         })
         return current
       }
@@ -76,19 +104,26 @@ test('renders EN & ZH UI, switches language, triggers manual handoff, and handle
   })
 
   const view = await mount(panel, { host, locale: 'en-US' })
-  assert.ok(view.find({ text: 'Agent Auto-Recover' }))
-  assert.ok(view.find({ label: 'Recovery Policy' }))
-  assert.ok(view.find({ label: 'Stage 3B Builder' }))
+  assert.ok(view.find({ text: 'Auto-Recover' }))
+  assert.ok(view.find({ label: 'Stage 3B Builder · sec-env' }))
+  assert.ok(view.find({ text: '2 errors · Gemini safety filter' }))
+  // Healthy session must NOT be rendered
+  assert.equal(view.find({ label: 'Normal Healthy Chat · sec-env' }), null)
 
   // Switch UI to Simplified Chinese via header button
   await view.press({ text: '中文' })
   assert.ok(view.find({ text: '智能体自动恢复' }))
-  assert.ok(view.find({ label: '当前恢复规则' }))
-  assert.ok(view.find({ text: '换模型接力' }))
+  assert.ok(view.find({ text: '报错 2 次 · Gemini 安全围栏误报' }))
+  assert.ok(view.find({ text: '换模型' }))
 
   // Trigger manual handoff in Chinese UI
-  await view.press({ text: '换模型接力' })
+  await view.press({ text: '换模型' })
   assert.ok(view.find({ text: 'Handed off "sess-1" to Kimi.' }))
+  assert.ok(view.find({ text: '已交接 Kimi' }))
+
+  // Dismiss incident -> empty state shown even though healthy session exists
+  await view.press({ text: '清除' })
+  assert.ok(view.find({ label: '当前无报错会话' }))
 
   await view.post('recover.updated', makeSnapshot({ language: 'zh', enabled: false }))
   assert.ok(view.find({ text: '已暂停' }))
@@ -98,16 +133,20 @@ test('renders EN & ZH UI, switches language, triggers manual handoff, and handle
   await view.unmount()
 })
 
-test('auto-detects Chinese locale from Orca host when language is auto', async () => {
+test('auto-detects Chinese locale and hides healthy sessions in empty state', async () => {
   const host = mockHost({
     requests: {
-      'recover.snapshot': () => makeSnapshot({ language: 'auto', sessions: [] })
+      'recover.snapshot': () =>
+        makeSnapshot({
+          language: 'auto',
+          sessions: [makeSnapshot().sessions[0]]
+        })
     }
   })
 
   const view = await mount(panel, { host, locale: 'zh-CN' })
   assert.ok(view.find({ text: '智能体自动恢复' }))
-  assert.ok(view.find({ label: '暂无监控中的对话' }))
+  assert.ok(view.find({ label: '当前无报错会话' }))
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.refusals, [])
   await view.unmount()

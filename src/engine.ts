@@ -29,6 +29,7 @@ import type {
   FallbackTarget,
   LanguagePref,
   RecoveryEventRecord,
+  RecoveryOutcome,
   SessionHealthStatus,
   SessionTrackView
 } from './protocol'
@@ -73,6 +74,10 @@ export interface SessionTrackRecord {
   apiRetries: number
   freshRestartUsed: boolean
   handoffCount: number
+  errorCount?: number
+  intervened?: boolean
+  recoveryOutcome?: RecoveryOutcome
+  handoffTargetLabel?: string
   triedTargets: string[]
   lastCategory?: FailureCategory
   lastReason?: string
@@ -282,12 +287,42 @@ export async function saveState(orca: OrcaWorkerApi, state: PersistedRecoverStat
   await orca.storage.set(STORAGE_KEY, payload as unknown as JsonValue)
 }
 
+function deriveRecoveryOutcome(rec: SessionTrackRecord): RecoveryOutcome | undefined {
+  if (rec.recoveryOutcome) return rec.recoveryOutcome
+  if (rec.status === 'tripped') return 'tripped'
+  if (rec.status === 'handed_off') return 'handed_off'
+  if (rec.status === 'fresh_restarted') return 'fresh_restarted'
+  if (rec.status === 'retrying') return 'recovering'
+  if (rec.lastCategory === 'quota') return 'yielded_quota'
+  if (rec.muted && rec.lastReason) return 'ignored'
+  if (rec.lastReason) return 'recovered'
+  return undefined
+}
+
 function toView(rec: SessionTrackRecord): SessionTrackView {
   const displayTitle = !isGenericTitle(rec.title)
     ? rec.title
     : rec.workspaceName
       ? `${rec.workspaceName} (${shortIdOf(rec.key)})`
       : `${rec.agent} (${shortIdOf(rec.key)})`
+
+  const inferredErrors = Math.max(
+    rec.filterRetries + rec.apiRetries + rec.handoffCount + (rec.freshRestartUsed ? 1 : 0),
+    rec.lastReason ? 1 : 0
+  )
+  const errorCount = typeof rec.errorCount === 'number' ? rec.errorCount : inferredErrors
+  const intervened =
+    typeof rec.intervened === 'boolean'
+      ? rec.intervened
+      : rec.filterRetries > 0 ||
+        rec.apiRetries > 0 ||
+        rec.freshRestartUsed ||
+        rec.handoffCount > 0 ||
+        rec.status === 'retrying' ||
+        rec.status === 'fresh_restarted' ||
+        rec.status === 'handed_off' ||
+        rec.status === 'tripped'
+  const recoveryOutcome = deriveRecoveryOutcome(rec)
 
   return {
     key: rec.key,
@@ -303,6 +338,10 @@ function toView(rec: SessionTrackRecord): SessionTrackView {
     apiRetries: rec.apiRetries,
     freshRestartUsed: rec.freshRestartUsed,
     handoffCount: rec.handoffCount,
+    errorCount,
+    intervened,
+    ...(recoveryOutcome ? { recoveryOutcome } : {}),
+    ...(rec.handoffTargetLabel ? { handoffTargetLabel: rec.handoffTargetLabel } : {}),
     ...(rec.lastCategory ? { lastCategory: rec.lastCategory } : {}),
     ...(rec.lastReason ? { lastReason: rec.lastReason } : {}),
     ...(rec.lastSnippet ? { lastSnippet: rec.lastSnippet } : {}),
@@ -784,6 +823,8 @@ export class AutoRecoverEngine {
     if (event.state === 'working') {
       if (rec.status === 'retrying') {
         rec.status = 'healthy'
+        rec.recoveryOutcome = 'recovered'
+        rec.lastActionAt = nowMs
       }
       await this.persistMutation((latest) => {
         this.mergeSessionRecord(latest, rec)
@@ -877,10 +918,15 @@ export class AutoRecoverEngine {
       })
 
       if (detection.category === 'none') {
-        if (event.mainAgent?.outcome === 'success' && (rec.apiRetries > 0 || rec.filterRetries > 0)) {
+        if (
+          event.mainAgent?.outcome === 'success' &&
+          (rec.apiRetries > 0 || rec.filterRetries > 0 || rec.recoveryOutcome === 'recovering')
+        ) {
           rec.apiRetries = 0
           rec.filterRetries = 0
           rec.status = 'healthy'
+          rec.recoveryOutcome = 'recovered'
+          rec.lastActionAt = nowMs
           await this.persistMutation((latest) => {
             this.mergeSessionRecord(latest, rec)
           })
@@ -903,6 +949,7 @@ export class AutoRecoverEngine {
       rec.lastDigest = digest
       rec.lastCategory = detection.category
       rec.lastReason = detection.reason
+      rec.errorCount = (rec.errorCount ?? 0) + 1
 
       // Re-check enabled/muted after async transcript reads before taking any action
       const preActionGate = await this.recheckAutomationAllowed(key)
@@ -917,6 +964,8 @@ export class AutoRecoverEngine {
       if (detection.category === 'quota') {
         if (!activeConfig.handoffOnQuota) {
           rec.lastActionAt = nowMs
+          rec.intervened = Boolean(rec.intervened)
+          rec.recoveryOutcome = 'yielded_quota'
           await this.persistMutation((latest) => {
             this.mergeSessionRecord(latest, rec)
             latest.history.push({
@@ -988,6 +1037,8 @@ export class AutoRecoverEngine {
               `[${rec.title}] Skipping escalation (${errKind}: ${sendRes.error ?? 'unknown'}); muting session.`
             )
             rec.muted = true
+            rec.intervened = Boolean(rec.intervened)
+            rec.recoveryOutcome = 'ignored'
             await this.persistMutation((latest) => {
               this.mergeSessionRecord(latest, rec, { forceMuted: true })
             })
@@ -1039,6 +1090,8 @@ export class AutoRecoverEngine {
           rec.apiRetries += 1
         }
         rec.status = 'retrying'
+        rec.intervened = true
+        rec.recoveryOutcome = 'recovering'
 
         const attemptNum = isFilter ? rec.filterRetries : rec.apiRetries
         const detail = `${
@@ -1161,6 +1214,8 @@ export class AutoRecoverEngine {
         })
         rec.freshRestartUsed = true
         rec.status = 'fresh_restarted'
+        rec.intervened = true
+        rec.recoveryOutcome = 'fresh_restarted'
 
         const childKey = launched.sessionId || launched.terminalId
         const childRecord: SessionTrackRecord | null = childKey
@@ -1265,6 +1320,9 @@ export class AutoRecoverEngine {
       })
       rec.status = 'handed_off'
       rec.handoffCount += 1
+      rec.intervened = true
+      rec.recoveryOutcome = 'handed_off'
+      rec.handoffTargetLabel = nextTarget.label
       const nextTried = [
         ...new Set([
           ...rec.triedTargets,
@@ -1351,6 +1409,8 @@ export class AutoRecoverEngine {
   ): Promise<{ handled: boolean; action: string }> {
     const nowMs = this.now()
     rec.status = 'tripped'
+    rec.intervened = true
+    rec.recoveryOutcome = 'tripped'
     rec.lastActionAt = nowMs
     rec.updatedAt = nowMs
     this.orca.log(`[${rec.title}] Circuit breaker tripped: ${detail}`)
@@ -1445,22 +1505,25 @@ export class AutoRecoverEngine {
   }
 
   async resetSession(sessionKey: string): Promise<AutoRecoverSnapshot> {
-    const state = await loadState(this.orca)
-    const rec = state.sessions[sessionKey]
-    if (rec) {
+    await this.persistMutation((state) => {
+      const rec = state.sessions[sessionKey]
+      if (!rec) return
       rec.status = 'healthy'
       rec.filterRetries = 0
       rec.apiRetries = 0
       rec.freshRestartUsed = false
       rec.handoffCount = 0
+      rec.errorCount = 0
+      rec.intervened = false
+      delete rec.recoveryOutcome
+      delete rec.handoffTargetLabel
       rec.triedTargets = [rec.model ? `${rec.agent}:${rec.model}` : rec.agent]
       delete rec.lastDigest
       delete rec.lastReason
       delete rec.lastCategory
       delete rec.lastActionAt
       rec.updatedAt = this.now()
-      await saveState(this.orca, state)
-    }
+    })
     return this.broadcastSnapshot()
   }
 
@@ -1472,6 +1535,10 @@ export class AutoRecoverEngine {
         rec.apiRetries = 0
         rec.freshRestartUsed = false
         rec.handoffCount = 0
+        rec.errorCount = 0
+        rec.intervened = false
+        delete rec.recoveryOutcome
+        delete rec.handoffTargetLabel
         rec.triedTargets = [rec.model ? `${rec.agent}:${rec.model}` : rec.agent]
         delete rec.lastDigest
         delete rec.lastReason
