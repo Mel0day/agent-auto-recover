@@ -114,7 +114,52 @@ export function extractOrcaSessionIdFromPaneKey(paneKey?: string): string | unde
   return m?.[1]?.trim() || undefined
 }
 
-const STANDALONE_WARNING_PREFIX = /^\s*(?:⚠\uFE0F?|❌|Error:|APIError:|Failed to )/i
+const STANDALONE_WARNING_PREFIX = /^\s*(?:⚠\uFE0F?|❌|Error:|API\s*Error:|Failed to )/i
+
+function stripOrcaSessionPrefix(raw?: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined
+  const trimmed = raw.trim()
+  if (!trimmed) return undefined
+  return trimmed.replace(/^orca_session_id:/, '').trim() || undefined
+}
+
+/**
+ * Extract canonical `{ sessionId, terminalId }` from `orca agent launch --json` output,
+ * supporting `outcome.sessionId`, `outcome.orcaSessionId`, `outcome.handle`
+ * (`orca_session_id:<uuid>`), and nested `launch.outcome.*` shapes.
+ */
+export function parseAgentLaunchJson(raw: unknown): { sessionId?: string; terminalId?: string } {
+  const root = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>
+  const res = (root.result && typeof root.result === 'object' ? root.result : root) as Record<string, unknown>
+  const nestedLaunch =
+    res.launch && typeof res.launch === 'object' ? (res.launch as Record<string, unknown>) : {}
+  const outcome =
+    res.outcome && typeof res.outcome === 'object'
+      ? (res.outcome as Record<string, unknown>)
+      : nestedLaunch.outcome && typeof nestedLaunch.outcome === 'object'
+        ? (nestedLaunch.outcome as Record<string, unknown>)
+        : {}
+
+  const sessionId =
+    stripOrcaSessionPrefix(outcome.orcaSessionId) ??
+    stripOrcaSessionPrefix(outcome.sessionId) ??
+    stripOrcaSessionPrefix(outcome.handle) ??
+    stripOrcaSessionPrefix(res.orcaSessionId) ??
+    stripOrcaSessionPrefix(res.sessionId) ??
+    stripOrcaSessionPrefix(res.handle)
+
+  const terminalId =
+    typeof outcome.terminalId === 'string' && outcome.terminalId.trim()
+      ? outcome.terminalId.trim()
+      : typeof res.terminalId === 'string' && res.terminalId.trim()
+        ? res.terminalId.trim()
+        : undefined
+
+  return {
+    ...(sessionId ? { sessionId } : {}),
+    ...(terminalId ? { terminalId } : {})
+  }
+}
 
 export function parseAgentReadJson(raw: unknown, fallbackId: string): TranscriptSnapshot {
   const root = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>
@@ -281,16 +326,7 @@ export function createCliRecoveryBackend(getConfiguredPath: () => string): Recov
         args.push('--model', opts.model)
       }
       const raw = (await runOrcaJson(cli, args, 30_000)) as Record<string, unknown>
-      const res = (raw.result && typeof raw.result === 'object' ? raw.result : raw) as Record<string, unknown>
-      const outcome = (res.outcome && typeof res.outcome === 'object' ? res.outcome : {}) as Record<string, unknown>
-      return {
-        ...(typeof outcome.sessionId === 'string' ? { sessionId: outcome.sessionId } : {}),
-        ...(typeof outcome.terminalId === 'string'
-          ? { terminalId: outcome.terminalId }
-          : typeof res.terminalId === 'string'
-            ? { terminalId: res.terminalId }
-            : {})
-      }
+      return parseAgentLaunchJson(raw)
     }
   }
 }

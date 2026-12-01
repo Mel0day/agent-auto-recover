@@ -14,6 +14,28 @@ interface PatternRule {
   category: 'quota' | 'safety_filter' | 'api_error'
   reason: string
   regex: RegExp
+  /** When true, only match inside an error frame, failed turn, or short non-success payload */
+  requireErrorContext?: boolean
+}
+
+export type SendErrorKind = 'session_closed' | 'target_rejected' | 'crash_or_unknown'
+
+const SESSION_CLOSED_RE =
+  /session_caller_not_live|its chat was closed|chat was closed|tab was closed|window was closed|session\s+\S+\s+has ended|has ended:\s*its chat|agent_unknown|session_not_found|unknown session|terminal not found|no such terminal/i
+
+const TARGET_REJECTED_RE =
+  /a bot takes --type|takes --type status|cannot dispatch to bot|not a valid dispatch target|invalid dispatch target/i
+
+/**
+ * Classify why an in-place recovery send failed so user-closed sessions and
+ * incompatible targets (such as Orca bots) never trigger unintended L2 restarts.
+ */
+export function classifySendError(error?: string): SendErrorKind {
+  const msg = (error ?? '').trim()
+  if (!msg) return 'crash_or_unknown'
+  if (SESSION_CLOSED_RE.test(msg)) return 'session_closed'
+  if (TARGET_REJECTED_RE.test(msg)) return 'target_rejected'
+  return 'crash_or_unknown'
 }
 
 // 1. Quota exhaustion patterns — yielded by default so Account Failover handles account rotation
@@ -38,13 +60,20 @@ const SAFETY_FILTER_RULES: PatternRule[] = [
     category: 'safety_filter',
     reason: 'claude_content_filter',
     regex:
-      /Output blocked by content filtering policy|blocked by (?:our |a )?content (?:filtering|moderation|safety) policy|violates? (?:our )?(?:usage|acceptable use|safety) polic/i
+      /Output blocked by content filtering policy|blocked by (?:our |a )?content (?:filtering|moderation|safety) policy|violates? (?:our )?(?:usage|acceptable use|safety) polic|safeguards flagged this message/i
   },
   {
     category: 'safety_filter',
     reason: 'provider_content_filter',
     regex:
-      /content_filter|content_management_policy|content_policy_violation|safety_filter|high risk content detected|The response was filtered due to the prompt triggering|sensitive content detected/i
+      /high risk content detected|The response was filtered due to the prompt triggering|sensitive content detected/i
+  },
+  {
+    category: 'safety_filter',
+    reason: 'provider_content_filter',
+    regex:
+      /\b(?:content_filter|content_management_policy|content_policy_violation|safety_filter)\b/i,
+    requireErrorContext: true
   },
   {
     category: 'safety_filter',
@@ -143,10 +172,16 @@ export function classifyFailure(opts: {
 
   // Only inspect the tail window (last 1800 chars) so old errors from 30 minutes ago don't re-trigger
   const focus = normalized.length > 1800 ? normalized.slice(-1800) : normalized
+  // For normal successful non-error-frame replies, strip fenced/inline code spans so
+  // technical discussions quoting error identifiers or notices never false-trigger.
+  const scanText =
+    outcomeSucceeded && !opts.fromErrorFrame
+      ? focus.replace(/```[\s\S]*?```/g, ' ').replace(/`[^`\n]+`/g, ' ')
+      : focus
 
   // 1. Quota check ALWAYS runs first so we never spam retries on quota walls
   for (const rule of QUOTA_RULES) {
-    const m = rule.regex.exec(focus)
+    const m = rule.regex.exec(scanText)
     if (m) {
       return {
         category: 'quota',
@@ -160,13 +195,18 @@ export function classifyFailure(opts: {
 
   // 2. Safety filter false-positive check (can appear even when CLI reports outcome=success!)
   for (const rule of [...SAFETY_FILTER_RULES, ...customRules.filter((r) => r.category === 'safety_filter')]) {
-    const m = rule.regex.exec(focus)
+    const m = rule.regex.exec(scanText)
     if (m) {
+      if (rule.requireErrorContext) {
+        const hasErrorContext =
+          outcomeFailed || Boolean(opts.fromErrorFrame) || (!outcomeSucceeded && normalized.length <= 400)
+        if (!hasErrorContext) continue
+      }
       // Guard against code discussions mentioning safety filters inside long successful outputs:
-      // a genuine safety filter block is typically short (<1200 chars) or ends with the notice,
+      // a genuine safety filter block is typically short (<900 chars) or ends with the notice,
       // unless explicitly marked as an error frame or failed outcome.
       const isLongNormalReply =
-        outcomeSucceeded && !opts.fromErrorFrame && normalized.length > 1400 && m.index < focus.length - 500
+        outcomeSucceeded && !opts.fromErrorFrame && normalized.length > 900 && m.index < scanText.length - 360
       if (!isLongNormalReply) {
         return {
           category: 'safety_filter',
@@ -181,9 +221,9 @@ export function classifyFailure(opts: {
   // If outcome explicitly succeeded and not an error frame, require the match to be near the very end
   // (e.g. a CLI printing an error line after stopping without setting failure outcome) and short.
   for (const rule of [...API_ERROR_RULES, ...customRules.filter((r) => r.category === 'api_error')]) {
-    const m = rule.regex.exec(focus)
+    const m = rule.regex.exec(scanText)
     if (m) {
-      const nearEnd = m.index >= focus.length - 360
+      const nearEnd = m.index >= scanText.length - 360
       if (outcomeFailed || opts.fromErrorFrame || (!outcomeSucceeded && nearEnd) || (normalized.length < 400 && nearEnd)) {
         return {
           category: 'api_error',
@@ -311,6 +351,7 @@ export function inferAgentName(title?: string, explicitAgent?: string): string {
 export function sanitizeHandoffExcerpt(text: string, maxLen = 1200): string {
   const cleaned = text
     .replace(/This request was blocked by Gemini'?s filters[^\n]*/gi, '[prior filter notice omitted]')
+    .replace(/API Error:[^\n]*safeguards flagged this message[^\n]*/gi, '[prior filter notice omitted]')
     .replace(/https?:\/\/policies\.google\.com\/[^\s)]+/gi, '')
     .replace(/https?:\/\/aistudio\.google\.com\/[^\s)]+/gi, '')
     .replace(/\n{3,}/g, '\n\n')

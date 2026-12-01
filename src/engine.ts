@@ -7,6 +7,7 @@ import type { JsonValue } from 'orca/host'
 import type { OrcaWorkerApi } from 'orca/worker'
 import {
   classifyFailure,
+  classifySendError,
   inferAgentName,
   normalizeEscalateMode,
   parseBackoffSeconds,
@@ -36,6 +37,8 @@ export const STORAGE_KEY = 'auto-recover.state.v1'
 const MAX_HISTORY = 40
 const MAX_TRACKED_SESSIONS = 30
 const METADATA_REFRESH_INTERVAL_MS = 10_000
+const WORKSPACE_STORM_WINDOW_MS = 5 * 60_000
+const MAX_AUTO_LAUNCHES_PER_WORKSPACE = 3
 
 const GENERIC_TITLES = new Set([
   'antigravity',
@@ -76,12 +79,15 @@ export interface SessionTrackRecord {
   lastSnippet?: string
   lastDigest?: string
   lastActionAt?: number
+  parentSessionKey?: string
+  rootSessionKey?: string
   updatedAt: number
 }
 
 export interface PersistedRecoverState {
   sessions: Record<string, SessionTrackRecord>
   history: RecoveryEventRecord[]
+  recentAutoLaunches?: Record<string, number[]>
 }
 
 export interface AutoRecoverConfig {
@@ -123,7 +129,18 @@ export interface EngineOptions {
 }
 
 function emptyState(): PersistedRecoverState {
-  return { sessions: {}, history: [] }
+  return { sessions: {}, history: [], recentAutoLaunches: {} }
+}
+
+function isLineageMuted(state: PersistedRecoverState, rec: SessionTrackRecord): boolean {
+  if (rec.muted) return true
+  if (rec.parentSessionKey && state.sessions[rec.parentSessionKey]?.muted) return true
+  if (rec.rootSessionKey && state.sessions[rec.rootSessionKey]?.muted) return true
+  return false
+}
+
+function isTerminalStatus(status: SessionHealthStatus): boolean {
+  return status === 'tripped' || status === 'handed_off' || status === 'fresh_restarted'
 }
 
 function isGenericTitle(title?: string): boolean {
@@ -226,7 +243,20 @@ export async function loadState(orca: OrcaWorkerApi): Promise<PersistedRecoverSt
     }
   }
   const history = Array.isArray(rec.history) ? (rec.history as RecoveryEventRecord[]) : []
-  return { sessions, history }
+  const rawLaunches =
+    rec.recentAutoLaunches &&
+    typeof rec.recentAutoLaunches === 'object' &&
+    !Array.isArray(rec.recentAutoLaunches)
+      ? (rec.recentAutoLaunches as Record<string, unknown>)
+      : {}
+  const recentAutoLaunches: Record<string, number[]> = {}
+  for (const [ws, list] of Object.entries(rawLaunches)) {
+    if (Array.isArray(list)) {
+      const nums = list.filter((n): n is number => typeof n === 'number' && Number.isFinite(n))
+      if (nums.length > 0) recentAutoLaunches[ws] = nums
+    }
+  }
+  return { sessions, history, recentAutoLaunches }
 }
 
 export async function saveState(orca: OrcaWorkerApi, state: PersistedRecoverState): Promise<void> {
@@ -237,9 +267,17 @@ export async function saveState(orca: OrcaWorkerApi, state: PersistedRecoverStat
   for (const s of entries) {
     boundedSessions[s.key] = s
   }
+  const recentAutoLaunches: Record<string, number[]> = {}
+  if (state.recentAutoLaunches) {
+    for (const [ws, list] of Object.entries(state.recentAutoLaunches)) {
+      const trimmed = list.slice(-10)
+      if (trimmed.length > 0) recentAutoLaunches[ws] = trimmed
+    }
+  }
   const payload: PersistedRecoverState = {
     sessions: boundedSessions,
-    history: state.history.slice(-MAX_HISTORY)
+    history: state.history.slice(-MAX_HISTORY),
+    ...(Object.keys(recentAutoLaunches).length > 0 ? { recentAutoLaunches } : {})
   }
   await orca.storage.set(STORAGE_KEY, payload as unknown as JsonValue)
 }
@@ -459,7 +497,8 @@ export class AutoRecoverEngine {
 
   async getSnapshot(refreshLive = false): Promise<AutoRecoverSnapshot> {
     const nowMs = this.now()
-    const [config, state] = await Promise.all([readConfig(this.orca), loadState(this.orca)])
+    let state = await loadState(this.orca)
+    const config = await readConfig(this.orca)
     let error: string | undefined
 
     // Auto-enrich sessions that only have generic titles (e.g. "antigravity") or missing workspace names
@@ -474,10 +513,12 @@ export class AutoRecoverEngine {
       this.lastMetadataSyncAt = nowMs
       try {
         const agents = await this.backend.listAgents()
-        const changed = this.mergeLiveAgents(state, agents, refreshLive, nowMs)
+        const latest = await loadState(this.orca)
+        const changed = this.mergeLiveAgents(latest, agents, refreshLive, nowMs)
         if (changed) {
-          await saveState(this.orca, state)
+          await saveState(this.orca, latest)
         }
+        state = latest
       } catch (e) {
         if (refreshLive) {
           error = e instanceof Error ? e.message : String(e)
@@ -569,6 +610,92 @@ export class AutoRecoverEngine {
     }
   }
 
+  /**
+   * Reload latest persisted state before writing so long async operations (CLI reads,
+   * backoff sleeps, session launches) never clobber concurrent user actions such as
+   * toggling pause/mute or updates to other sessions.
+   */
+  private async persistMutation(
+    mutator: (latest: PersistedRecoverState) => void
+  ): Promise<PersistedRecoverState> {
+    const latest = await loadState(this.orca)
+    mutator(latest)
+    await saveState(this.orca, latest)
+    return latest
+  }
+
+  private mergeSessionRecord(
+    latest: PersistedRecoverState,
+    rec: SessionTrackRecord,
+    opts?: { forceMuted?: boolean }
+  ): void {
+    const cur = latest.sessions[rec.key]
+    latest.sessions[rec.key] = cur
+      ? {
+          ...cur,
+          ...rec,
+          muted: opts?.forceMuted !== undefined ? opts.forceMuted : Boolean(cur.muted || rec.muted)
+        }
+      : { ...rec }
+  }
+
+  private mergeChildSessionRecord(
+    latest: PersistedRecoverState,
+    child: SessionTrackRecord
+  ): void {
+    const cur = latest.sessions[child.key]
+    if (!cur) {
+      latest.sessions[child.key] = { ...child }
+      return
+    }
+    latest.sessions[child.key] = {
+      ...child,
+      ...cur,
+      // Always inherit lineage & escalation constraints even if a `working` event
+      // created a skeleton record before `launchSession` returned.
+      freshRestartUsed: cur.freshRestartUsed || child.freshRestartUsed,
+      handoffCount: Math.max(cur.handoffCount, child.handoffCount),
+      triedTargets: [...new Set([...child.triedTargets, ...cur.triedTargets])],
+      ...(child.parentSessionKey ? { parentSessionKey: child.parentSessionKey } : {}),
+      ...(child.rootSessionKey ? { rootSessionKey: child.rootSessionKey } : {}),
+      muted: Boolean(cur.muted || child.muted)
+    }
+  }
+
+  private async recheckAutomationAllowed(key: string): Promise<{
+    allowed: boolean
+    reason?: string
+    freshConfig: AutoRecoverConfig
+    freshState: PersistedRecoverState
+  }> {
+    const [freshConfig, freshState] = await Promise.all([readConfig(this.orca), loadState(this.orca)])
+    if (!freshConfig.enabled) {
+      return { allowed: false, reason: 'disabled_during_wait', freshConfig, freshState }
+    }
+    const freshRec = freshState.sessions[key]
+    if (freshRec) {
+      if (isLineageMuted(freshState, freshRec)) {
+        return { allowed: false, reason: 'muted_during_wait', freshConfig, freshState }
+      }
+      if (isTerminalStatus(freshRec.status)) {
+        return { allowed: false, reason: freshRec.status, freshConfig, freshState }
+      }
+    }
+    return { allowed: true, freshConfig, freshState }
+  }
+
+  private recordWorkspaceAutoLaunch(
+    state: PersistedRecoverState,
+    workspaceId: string,
+    atMs: number
+  ): void {
+    const cutoff = atMs - WORKSPACE_STORM_WINDOW_MS
+    if (!state.recentAutoLaunches) state.recentAutoLaunches = {}
+    const existing = (state.recentAutoLaunches[workspaceId] ?? []).filter((t) => t >= cutoff)
+    existing.push(atMs)
+    state.recentAutoLaunches[workspaceId] = existing
+  }
+
   private async sendPrompt(
     rec: SessionTrackRecord,
     text: string
@@ -658,18 +785,26 @@ export class AutoRecoverEngine {
       if (rec.status === 'retrying') {
         rec.status = 'healthy'
       }
-      await saveState(this.orca, state)
+      await this.persistMutation((latest) => {
+        this.mergeSessionRecord(latest, rec)
+      })
       return { handled: false, action: 'working' }
     }
 
     if (!config.enabled) {
-      await saveState(this.orca, state)
+      await this.persistMutation((latest) => {
+        this.mergeSessionRecord(latest, rec)
+      })
       return { handled: false, action: 'disabled' }
     }
 
-    if (rec.muted || rec.status === 'tripped' || rec.status === 'handed_off') {
-      await saveState(this.orca, state)
-      return { handled: false, action: rec.muted ? 'muted' : rec.status }
+    const mutedByLineage = isLineageMuted(state, rec)
+    if (mutedByLineage || isTerminalStatus(rec.status)) {
+      if (mutedByLineage && !rec.muted) rec.muted = true
+      await this.persistMutation((latest) => {
+        this.mergeSessionRecord(latest, rec)
+      })
+      return { handled: false, action: mutedByLineage ? 'muted' : rec.status }
     }
 
     if (this.inFlight.has(key)) {
@@ -677,7 +812,9 @@ export class AutoRecoverEngine {
     }
 
     if (rec.lastActionAt && nowMs - rec.lastActionAt < config.cooldownMs) {
-      await saveState(this.orca, state)
+      await this.persistMutation((latest) => {
+        this.mergeSessionRecord(latest, rec)
+      })
       return { handled: false, action: 'cooldown' }
     }
 
@@ -744,58 +881,100 @@ export class AutoRecoverEngine {
           rec.apiRetries = 0
           rec.filterRetries = 0
           rec.status = 'healthy'
-          await saveState(this.orca, state)
+          await this.persistMutation((latest) => {
+            this.mergeSessionRecord(latest, rec)
+          })
           await this.broadcastSnapshot()
         } else {
-          await saveState(this.orca, state)
+          await this.persistMutation((latest) => {
+            this.mergeSessionRecord(latest, rec)
+          })
         }
         return { handled: false, action: 'no_failure_detected' }
       }
 
       const digest = shortHash(`${detection.category}|${detection.reason}|${detection.matchedSnippet}`)
       if (rec.lastDigest === digest && rec.lastActionAt && nowMs - rec.lastActionAt < config.cooldownMs * 3) {
-        await saveState(this.orca, state)
+        await this.persistMutation((latest) => {
+          this.mergeSessionRecord(latest, rec)
+        })
         return { handled: false, action: 'duplicate_digest' }
       }
       rec.lastDigest = digest
       rec.lastCategory = detection.category
       rec.lastReason = detection.reason
 
+      // Re-check enabled/muted after async transcript reads before taking any action
+      const preActionGate = await this.recheckAutomationAllowed(key)
+      if (!preActionGate.allowed) {
+        this.orca.log(
+          `[${rec.title}] Aborting recovery before action (${preActionGate.reason ?? 'paused/muted'}).`
+        )
+        return { handled: false, action: preActionGate.reason ?? 'muted_during_wait' }
+      }
+      const activeConfig = preActionGate.freshConfig
+
       if (detection.category === 'quota') {
-        if (!config.handoffOnQuota) {
+        if (!activeConfig.handoffOnQuota) {
           rec.lastActionAt = nowMs
-          state.history.push({
-            at: nowMs,
-            sessionKey: key,
-            title: rec.title,
-            agent: rec.agent,
-            category: 'quota',
-            action: 'yielded_quota',
-            detail: `Detected quota wall (${detection.reason}); yielded to Account Failover.`
+          await this.persistMutation((latest) => {
+            this.mergeSessionRecord(latest, rec)
+            latest.history.push({
+              at: nowMs,
+              sessionKey: key,
+              title: rec.title,
+              agent: rec.agent,
+              category: 'quota',
+              action: 'yielded_quota',
+              detail: `Detected quota wall (${detection.reason}); yielded to Account Failover.`
+            })
           })
-          await saveState(this.orca, state)
           await this.broadcastSnapshot()
           return { handled: true, action: 'yielded_quota' }
         }
-        return this.escalateSession(rec, state, config, detection.category, detection.reason, transcript)
+        return this.escalateSession(
+          rec,
+          preActionGate.freshState,
+          activeConfig,
+          detection.category,
+          detection.reason,
+          transcript
+        )
       }
 
       const isFilter = detection.category === 'safety_filter'
       const currentCount = isFilter ? rec.filterRetries : rec.apiRetries
-      const maxRetries = isFilter ? config.maxFilterRetries : config.maxApiRetries
+      const maxRetries = isFilter ? activeConfig.maxFilterRetries : activeConfig.maxApiRetries
 
       if (currentCount < maxRetries) {
+        // Persist tracking record before backoff sleep so the session is immediately
+        // visible and muteable from the panel while waiting.
+        await this.persistMutation((latest) => {
+          this.mergeSessionRecord(latest, rec)
+        })
+
         const delaySec =
-          config.backoffSeconds[Math.min(currentCount, config.backoffSeconds.length - 1)] ?? 5
+          activeConfig.backoffSeconds[Math.min(currentCount, activeConfig.backoffSeconds.length - 1)] ?? 5
         if (delaySec > 0) {
           await this.sleep(delaySec * 1000)
         }
 
+        // Re-check latest settings & mute state after backoff sleep so clicking
+        // Pause / Ignore during wait immediately cancels the pending retry.
+        const postSleepGate = await this.recheckAutomationAllowed(key)
+        if (!postSleepGate.allowed) {
+          this.orca.log(
+            `[${rec.title}] Aborting recovery after backoff (${postSleepGate.reason ?? 'paused/muted'}).`
+          )
+          return { handled: false, action: postSleepGate.reason ?? 'muted_during_wait' }
+        }
+        const liveConfig = postSleepGate.freshConfig
+
         const prompt = isFilter
-          ? config.filterRetryPrompts[
-              Math.min(currentCount, config.filterRetryPrompts.length - 1)
+          ? liveConfig.filterRetryPrompts[
+              Math.min(currentCount, liveConfig.filterRetryPrompts.length - 1)
             ]
-          : config.apiRetryPrompt
+          : liveConfig.apiRetryPrompt
 
         const sendRes = await this.sendPrompt(rec, prompt)
         const actionAt = this.now()
@@ -803,30 +982,53 @@ export class AutoRecoverEngine {
         rec.updatedAt = actionAt
 
         if (!sendRes.ok) {
-          // If in-place send failed (e.g. crashed chat process), automatically escalate to L2!
+          const errKind = classifySendError(sendRes.error)
+          if (errKind === 'session_closed' || errKind === 'target_rejected') {
+            this.orca.log(
+              `[${rec.title}] Skipping escalation (${errKind}: ${sendRes.error ?? 'unknown'}); muting session.`
+            )
+            rec.muted = true
+            await this.persistMutation((latest) => {
+              this.mergeSessionRecord(latest, rec, { forceMuted: true })
+            })
+            await this.broadcastSnapshot()
+            return { handled: false, action: errKind }
+          }
+
+          // Genuine process crash / unknown send error: re-check gate before escalating to L2
+          const postErrorGate = await this.recheckAutomationAllowed(key)
+          if (!postErrorGate.allowed) {
+            this.orca.log(
+              `[${rec.title}] Skipping send_error escalation (${postErrorGate.reason ?? 'paused/muted'}).`
+            )
+            return { handled: false, action: postErrorGate.reason ?? 'muted_during_wait' }
+          }
+
           this.orca.log(
             `[${rec.title}] In-place send failed (${sendRes.error ?? 'unknown'}); escalating to fresh/fallback...`
           )
-          if (config.escalateMode !== 'notify-only' && rec.workspaceId) {
+          if (postErrorGate.freshConfig.escalateMode !== 'notify-only' && rec.workspaceId) {
             return this.escalateSession(
               rec,
-              state,
-              config,
+              postErrorGate.freshState,
+              postErrorGate.freshConfig,
               detection.category,
               `${detection.reason} (send_error)`,
               transcript
             )
           }
-          state.history.push({
-            at: actionAt,
-            sessionKey: key,
-            title: rec.title,
-            agent: rec.agent,
-            category: detection.category,
-            action: 'error',
-            detail: `Failed to send recovery prompt: ${sendRes.error ?? 'unknown error'}`
+          await this.persistMutation((latest) => {
+            this.mergeSessionRecord(latest, rec)
+            latest.history.push({
+              at: actionAt,
+              sessionKey: key,
+              title: rec.title,
+              agent: rec.agent,
+              category: detection.category,
+              action: 'error',
+              detail: `Failed to send recovery prompt: ${sendRes.error ?? 'unknown error'}`
+            })
           })
-          await saveState(this.orca, state)
           await this.broadcastSnapshot()
           return { handled: true, action: 'send_error' }
         }
@@ -843,26 +1045,35 @@ export class AutoRecoverEngine {
           isFilter ? 'Safety filter false positive' : 'API/network error'
         } (${detection.reason}) — sent retry ${attemptNum}/${maxRetries}`
         this.orca.log(`[${rec.title}] ${detail}`)
-        state.history.push({
-          at: actionAt,
-          sessionKey: key,
-          title: rec.title,
-          agent: rec.agent,
-          category: detection.category,
-          action: 'retried_in_place',
-          detail
+        await this.persistMutation((latest) => {
+          this.mergeSessionRecord(latest, rec)
+          latest.history.push({
+            at: actionAt,
+            sessionKey: key,
+            title: rec.title,
+            agent: rec.agent,
+            category: detection.category,
+            action: 'retried_in_place',
+            detail
+          })
         })
-        await saveState(this.orca, state)
         await this.notify(
           `Agent Auto-Recover (${rec.agent})`,
           `${rec.title}: ${detail}`,
-          config.notifyOnAction
+          liveConfig.notifyOnAction
         )
         await this.broadcastSnapshot()
         return { handled: true, action: 'retried_in_place' }
       }
 
-      return this.escalateSession(rec, state, config, detection.category, detection.reason, transcript)
+      return this.escalateSession(
+        rec,
+        preActionGate.freshState,
+        activeConfig,
+        detection.category,
+        detection.reason,
+        transcript
+      )
     } finally {
       this.inFlight.delete(key)
     }
@@ -881,6 +1092,18 @@ export class AutoRecoverEngine {
     rec.lastActionAt = nowMs
     rec.updatedAt = nowMs
 
+    if (!forcedMode) {
+      const gate = await this.recheckAutomationAllowed(rec.key)
+      if (!gate.allowed) {
+        this.orca.log(
+          `[${rec.title}] Aborting escalation (${gate.reason ?? 'paused/muted'}).`
+        )
+        return { handled: false, action: gate.reason ?? 'muted_during_wait' }
+      }
+      config = gate.freshConfig
+      state = gate.freshState
+    }
+
     const effectiveMode = forcedMode
       ? forcedMode === 'fresh'
         ? 'fresh-then-fallback'
@@ -898,6 +1121,22 @@ export class AutoRecoverEngine {
           : `Retries exhausted (${reason}); escalation mode is notify-only.`
       )
     }
+
+    if (!forcedMode) {
+      const cutoff = nowMs - WORKSPACE_STORM_WINDOW_MS
+      const recent = (state.recentAutoLaunches?.[rec.workspaceId] ?? []).filter((t) => t >= cutoff)
+      if (recent.length >= MAX_AUTO_LAUNCHES_PER_WORKSPACE) {
+        return this.tripCircuitBreaker(
+          rec,
+          state,
+          config,
+          category,
+          `Workspace auto-launch storm guard triggered (${recent.length} automatic launches in ${Math.round(WORKSPACE_STORM_WINDOW_MS / 60_000)}m) after ${reason}.`
+        )
+      }
+    }
+
+    const rootKey = rec.rootSessionKey || rec.key
 
     if (
       forcedMode === 'fresh' ||
@@ -924,45 +1163,59 @@ export class AutoRecoverEngine {
         rec.status = 'fresh_restarted'
 
         const childKey = launched.sessionId || launched.terminalId
-        if (childKey) {
-          state.sessions[childKey] = {
-            key: childKey,
-            ...(launched.sessionId ? { sessionId: launched.sessionId } : {}),
-            ...(launched.terminalId ? { terminalId: launched.terminalId } : {}),
-            workspaceId: rec.workspaceId,
-            ...(rec.workspaceName ? { workspaceName: rec.workspaceName } : {}),
-            agent: rec.agent,
-            ...(rec.model ? { model: rec.model } : {}),
-            title: `${rec.title} (Fresh)`,
-            status: 'healthy',
-            muted: false,
-            filterRetries: 0,
-            apiRetries: 0,
-            freshRestartUsed: true,
-            handoffCount: rec.handoffCount,
-            triedTargets: [
-              ...new Set([
-                ...rec.triedTargets,
-                rec.model ? `${rec.agent}:${rec.model}` : rec.agent
-              ])
-            ],
-            updatedAt: nowMs
-          }
-        }
+        const childRecord: SessionTrackRecord | null = childKey
+          ? {
+              key: childKey,
+              ...(launched.sessionId ? { sessionId: launched.sessionId } : {}),
+              ...(launched.terminalId ? { terminalId: launched.terminalId } : {}),
+              workspaceId: rec.workspaceId,
+              ...(rec.workspaceName ? { workspaceName: rec.workspaceName } : {}),
+              agent: rec.agent,
+              ...(rec.model ? { model: rec.model } : {}),
+              title: `${rec.title} (Fresh)`,
+              status: 'healthy',
+              muted: false,
+              filterRetries: 0,
+              apiRetries: 0,
+              freshRestartUsed: true,
+              handoffCount: rec.handoffCount,
+              triedTargets: [
+                ...new Set([
+                  ...rec.triedTargets,
+                  rec.model ? `${rec.agent}:${rec.model}` : rec.agent
+                ])
+              ],
+              parentSessionKey: rec.key,
+              rootSessionKey: rootKey,
+              updatedAt: nowMs
+            }
+          : null
 
         const detail = `Started fresh-context ${rec.agent} session after ${reason}`
         this.orca.log(`[${rec.title}] ${detail}`)
-        state.history.push({
-          at: nowMs,
-          sessionKey: rec.key,
-          title: rec.title,
-          agent: rec.agent,
-          category,
-          action: 'fresh_restarted',
-          detail,
-          targetLabel: `${rec.agent} (fresh)`
+        await this.persistMutation((latest) => {
+          this.mergeSessionRecord(latest, rec)
+          if (childRecord) {
+            const parentNowMuted = Boolean(
+              latest.sessions[rec.key]?.muted || latest.sessions[rootKey]?.muted
+            )
+            if (parentNowMuted) childRecord.muted = true
+            this.mergeChildSessionRecord(latest, childRecord)
+          }
+          if (!forcedMode && rec.workspaceId) {
+            this.recordWorkspaceAutoLaunch(latest, rec.workspaceId, nowMs)
+          }
+          latest.history.push({
+            at: nowMs,
+            sessionKey: rec.key,
+            title: rec.title,
+            agent: rec.agent,
+            category,
+            action: 'fresh_restarted',
+            detail,
+            targetLabel: `${rec.agent} (fresh)`
+          })
         })
-        await saveState(this.orca, state)
         await this.notify(
           `Agent Auto-Recover: Fresh Context`,
           `${rec.title}: restarted with clean ${rec.agent} context`,
@@ -1022,40 +1275,54 @@ export class AutoRecoverEngine {
       rec.triedTargets = nextTried
 
       const childKey = launched.sessionId || launched.terminalId
-      if (childKey) {
-        state.sessions[childKey] = {
-          key: childKey,
-          ...(launched.sessionId ? { sessionId: launched.sessionId } : {}),
-          ...(launched.terminalId ? { terminalId: launched.terminalId } : {}),
-          workspaceId: rec.workspaceId,
-          ...(rec.workspaceName ? { workspaceName: rec.workspaceName } : {}),
-          agent: nextTarget.agent,
-          ...(nextTarget.model ? { model: nextTarget.model } : {}),
-          title: `${rec.title} -> ${nextTarget.label}`,
-          status: 'healthy',
-          muted: false,
-          filterRetries: 0,
-          apiRetries: 0,
-          freshRestartUsed: true,
-          handoffCount: rec.handoffCount,
-          triedTargets: nextTried,
-          updatedAt: nowMs
-        }
-      }
+      const childRecord: SessionTrackRecord | null = childKey
+        ? {
+            key: childKey,
+            ...(launched.sessionId ? { sessionId: launched.sessionId } : {}),
+            ...(launched.terminalId ? { terminalId: launched.terminalId } : {}),
+            workspaceId: rec.workspaceId,
+            ...(rec.workspaceName ? { workspaceName: rec.workspaceName } : {}),
+            agent: nextTarget.agent,
+            ...(nextTarget.model ? { model: nextTarget.model } : {}),
+            title: `${rec.title} -> ${nextTarget.label}`,
+            status: 'healthy',
+            muted: false,
+            filterRetries: 0,
+            apiRetries: 0,
+            freshRestartUsed: true,
+            handoffCount: rec.handoffCount,
+            triedTargets: nextTried,
+            parentSessionKey: rec.key,
+            rootSessionKey: rootKey,
+            updatedAt: nowMs
+          }
+        : null
 
       const detail = `Handed off ${rec.agent} -> ${nextTarget.label} after ${reason}`
       this.orca.log(`[${rec.title}] ${detail}`)
-      state.history.push({
-        at: nowMs,
-        sessionKey: rec.key,
-        title: rec.title,
-        agent: rec.agent,
-        category,
-        action: 'handed_off',
-        detail,
-        targetLabel: nextTarget.label
+      await this.persistMutation((latest) => {
+        this.mergeSessionRecord(latest, rec)
+        if (childRecord) {
+          const parentNowMuted = Boolean(
+            latest.sessions[rec.key]?.muted || latest.sessions[rootKey]?.muted
+          )
+          if (parentNowMuted) childRecord.muted = true
+          this.mergeChildSessionRecord(latest, childRecord)
+        }
+        if (!forcedMode && rec.workspaceId) {
+          this.recordWorkspaceAutoLaunch(latest, rec.workspaceId, nowMs)
+        }
+        latest.history.push({
+          at: nowMs,
+          sessionKey: rec.key,
+          title: rec.title,
+          agent: rec.agent,
+          category,
+          action: 'handed_off',
+          detail,
+          targetLabel: nextTarget.label
+        })
       })
-      await saveState(this.orca, state)
       await this.notify(
         `Agent Auto-Recover: Model Handoff`,
         `${rec.title}: switched to ${nextTarget.label}`,
@@ -1077,7 +1344,7 @@ export class AutoRecoverEngine {
 
   private async tripCircuitBreaker(
     rec: SessionTrackRecord,
-    state: PersistedRecoverState,
+    _state: PersistedRecoverState,
     config: AutoRecoverConfig,
     category: FailureCategory,
     detail: string
@@ -1087,16 +1354,18 @@ export class AutoRecoverEngine {
     rec.lastActionAt = nowMs
     rec.updatedAt = nowMs
     this.orca.log(`[${rec.title}] Circuit breaker tripped: ${detail}`)
-    state.history.push({
-      at: nowMs,
-      sessionKey: rec.key,
-      title: rec.title,
-      agent: rec.agent,
-      category,
-      action: 'tripped',
-      detail
+    await this.persistMutation((latest) => {
+      this.mergeSessionRecord(latest, rec)
+      latest.history.push({
+        at: nowMs,
+        sessionKey: rec.key,
+        title: rec.title,
+        agent: rec.agent,
+        category,
+        action: 'tripped',
+        detail
+      })
     })
-    await saveState(this.orca, state)
     await this.notify(
       `Agent Auto-Recover: Attention Needed`,
       `${rec.title}: ${detail}`,
@@ -1119,13 +1388,29 @@ export class AutoRecoverEngine {
   }
 
   async toggleMute(sessionKey: string, muted: boolean): Promise<AutoRecoverSnapshot> {
-    const state = await loadState(this.orca)
-    const rec = state.sessions[sessionKey]
-    if (rec) {
+    const nowMs = this.now()
+    await this.persistMutation((state) => {
+      const rec = state.sessions[sessionKey]
+      if (!rec) return
       rec.muted = muted
-      rec.updatedAt = this.now()
-      await saveState(this.orca, state)
-    }
+      rec.updatedAt = nowMs
+      if (muted) {
+        // Silence the entire recovery lineage (root, parent, siblings, spawned children)
+        // so pausing any tab in a recovery chain stops all related tabs immediately.
+        const rootKey = rec.rootSessionKey || rec.key
+        for (const s of Object.values(state.sessions)) {
+          if (
+            s.key === rootKey ||
+            s.rootSessionKey === rootKey ||
+            s.parentSessionKey === sessionKey ||
+            s.parentSessionKey === rootKey
+          ) {
+            s.muted = true
+            s.updatedAt = nowMs
+          }
+        }
+      }
+    })
     return this.broadcastSnapshot()
   }
 
@@ -1180,20 +1465,21 @@ export class AutoRecoverEngine {
   }
 
   async resetAll(): Promise<AutoRecoverSnapshot> {
-    const state = await loadState(this.orca)
-    for (const rec of Object.values(state.sessions)) {
-      rec.status = 'healthy'
-      rec.filterRetries = 0
-      rec.apiRetries = 0
-      rec.freshRestartUsed = false
-      rec.handoffCount = 0
-      rec.triedTargets = [rec.model ? `${rec.agent}:${rec.model}` : rec.agent]
-      delete rec.lastDigest
-      delete rec.lastReason
-      delete rec.lastCategory
-      delete rec.lastActionAt
-    }
-    await saveState(this.orca, state)
+    await this.persistMutation((state) => {
+      for (const rec of Object.values(state.sessions)) {
+        rec.status = 'healthy'
+        rec.filterRetries = 0
+        rec.apiRetries = 0
+        rec.freshRestartUsed = false
+        rec.handoffCount = 0
+        rec.triedTargets = [rec.model ? `${rec.agent}:${rec.model}` : rec.agent]
+        delete rec.lastDigest
+        delete rec.lastReason
+        delete rec.lastCategory
+        delete rec.lastActionAt
+      }
+      state.recentAutoLaunches = {}
+    })
     this.orca.log('Reset all Auto-Recover session counters and circuit breakers.')
     return this.broadcastSnapshot()
   }

@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "agent-auto-recover",
   "name": "Agent Auto-Recover",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "Zero-polling automatic recovery for stalled AI coding sessions: detects API disconnects and false-positive safety filter blocks across Gemini, Kimi, Claude, GLM, DeepSeek, and Codex, retries with escalating neutral prompts, restarts once with a fresh context, then hands off down your fallback model chain.",
   "author": {
     "name": "Mel0day",
