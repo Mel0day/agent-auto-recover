@@ -116,6 +116,10 @@ export function createWorkerRuntime(
     return engine.setEnabled(Boolean(input.enabled))
   })
 
+  orca.panels.handle('recover.setLanguage', async (input) => {
+    return engine.setLanguage(input.language)
+  })
+
   orca.panels.handle('recover.toggleMute', async (input) => {
     return engine.toggleMute(input.sessionKey, Boolean(input.muted))
   })

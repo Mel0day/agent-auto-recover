@@ -1,4 +1,4 @@
-// Panel UI tests using Orca's native component test harness.
+// Panel UI tests using Orca's native component test harness (covers EN & ZH i18n).
 import { assert, mockHost, mount, test } from 'orca/testing'
 import type { AutoRecoverSnapshot } from './protocol'
 import * as panel from './panel'
@@ -6,6 +6,7 @@ import * as panel from './panel'
 function makeSnapshot(overrides: Partial<AutoRecoverSnapshot> = {}): AutoRecoverSnapshot {
   return {
     enabled: true,
+    language: 'en',
     escalateMode: 'fresh-then-fallback',
     fallbackChain: [
       { raw: 'antigravity', agent: 'antigravity', label: 'Gemini (Antigravity)' },
@@ -44,16 +45,19 @@ function makeSnapshot(overrides: Partial<AutoRecoverSnapshot> = {}): AutoRecover
   }
 }
 
-test('renders fallback policy, session controls, manual handoff, and worker updates', async () => {
-  let current = makeSnapshot()
+test('renders EN & ZH UI, switches language, triggers manual handoff, and handles updates', async () => {
+  let current = makeSnapshot({ language: 'en' })
   const host = mockHost({
     requests: {
       'recover.snapshot': () => current,
+      'recover.setLanguage': ({ language }) => {
+        current = { ...current, language }
+        return current
+      },
       'recover.manualHandoff': ({ sessionKey }) => {
         current = makeSnapshot({
-          sessions: [
-            { ...current.sessions[0], status: 'handed_off', handoffCount: 1 }
-          ]
+          language: current.language,
+          sessions: [{ ...current.sessions[0], status: 'handed_off', handoffCount: 1 }]
         })
         return {
           ok: true,
@@ -63,6 +67,7 @@ test('renders fallback policy, session controls, manual handoff, and worker upda
       },
       'recover.toggleMute': ({ muted }) => {
         current = makeSnapshot({
+          language: current.language,
           sessions: [{ ...current.sessions[0], muted, status: muted ? 'muted' : 'retrying' }]
         })
         return current
@@ -70,31 +75,39 @@ test('renders fallback policy, session controls, manual handoff, and worker upda
     }
   })
 
-  const view = await mount(panel, { host })
+  const view = await mount(panel, { host, locale: 'en-US' })
   assert.ok(view.find({ text: 'Agent Auto-Recover' }))
-  assert.ok(view.find({ label: 'Escalation Policy' }))
+  assert.ok(view.find({ label: 'Recovery Policy' }))
   assert.ok(view.find({ label: 'Stage 3B Builder' }))
 
-  await view.press({ text: 'Handoff' })
+  // Switch UI to Simplified Chinese via header button
+  await view.press({ text: '中文' })
+  assert.ok(view.find({ text: '智能体自动恢复' }))
+  assert.ok(view.find({ label: '当前恢复规则' }))
+  assert.ok(view.find({ text: '换模型接力' }))
+
+  // Trigger manual handoff in Chinese UI
+  await view.press({ text: '换模型接力' })
   assert.ok(view.find({ text: 'Handed off "sess-1" to Kimi.' }))
 
-  await view.post('recover.updated', makeSnapshot({ enabled: false }))
-  assert.ok(view.find({ text: 'Paused' }))
+  await view.post('recover.updated', makeSnapshot({ language: 'zh', enabled: false }))
+  assert.ok(view.find({ text: '已暂停' }))
 
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.refusals, [])
   await view.unmount()
 })
 
-test('renders empty state when no sessions are tracked', async () => {
+test('auto-detects Chinese locale from Orca host when language is auto', async () => {
   const host = mockHost({
     requests: {
-      'recover.snapshot': () => makeSnapshot({ sessions: [] })
+      'recover.snapshot': () => makeSnapshot({ language: 'auto', sessions: [] })
     }
   })
 
-  const view = await mount(panel, { host })
-  assert.ok(view.find({ label: 'No tracked sessions yet' }))
+  const view = await mount(panel, { host, locale: 'zh-CN' })
+  assert.ok(view.find({ text: '智能体自动恢复' }))
+  assert.ok(view.find({ label: '暂无监控中的对话' }))
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.refusals, [])
   await view.unmount()

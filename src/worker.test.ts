@@ -358,3 +358,102 @@ test('yields quota exhaustion to Account Failover and supports terminal.sendText
   assert.deepEqual(worker.refusals, [])
   await worker.deactivate()
 })
+
+test('enriches generic agent titles from live listAgents and escalates on send_error', async () => {
+  let now = 1_760_000_000_000
+  const launched: { agent: string; workspaceId: string }[] = []
+
+  const backend: RecoveryBackend = {
+    async listAgents() {
+      return [
+        {
+          orcaSessionId: 'sess-real-1',
+          kind: 'chat',
+          agent: 'antigravity',
+          state: 'done',
+          worktreeId: 'ws-main',
+          workspace: '安全环境开发工作流',
+          title: '商业银行环境升级至 v2.0',
+          lastAssistantMessage: '已完成 4 个包烘焙校验',
+          updatedAt: now
+        }
+      ]
+    },
+    async readTranscript(sessionId) {
+      return {
+        orcaSessionId: sessionId,
+        agent: 'antigravity',
+        entries: [],
+        tailText: 'Error: ECONNRESET socket hang up',
+        hasErrorEntry: true
+      }
+    },
+    async sendToChatSession() {
+      throw new Error('chat process exited')
+    },
+    async launchSession(opts) {
+      launched.push({ agent: opts.agent, workspaceId: opts.workspaceId })
+      return { sessionId: 'sess-fresh-child' }
+    }
+  }
+
+  const host = mockHost({
+    capabilities: [
+      'storage:own',
+      'settings:own',
+      'notifications:show',
+      'agent:read',
+      'terminal:read',
+      'terminal:send',
+      'workspace:read'
+    ],
+    settings: {
+      backoffSeconds: '0',
+      language: 'zh'
+    },
+    results: {
+      'notifications.show': { delivered: true },
+      'statusBar.update': { ok: true }
+    }
+  })
+
+  let runtime: ReturnType<typeof main.createWorkerRuntime> | null = null
+  const worker = await mountWorker(
+    {
+      default(orca) {
+        runtime = main.createWorkerRuntime(orca, {
+          backend,
+          now: () => now,
+          sleep: async () => {}
+        })
+      },
+      deactivate() {
+        runtime?.dispose()
+      }
+    },
+    { host }
+  )
+
+  // Event arrives with generic title "antigravity"; sendToChatSession throws -> auto-escalates to fresh restart
+  const res = await runtime!.engine.handleAgentStatus({
+    workspaceId: 'ws-main',
+    paneKey: 'pane-x',
+    sessionId: 'sess-real-1',
+    title: 'antigravity',
+    state: 'blocked',
+    receivedAt: now
+  })
+  assert.equal(res.action, 'fresh_restarted')
+  assert.equal(launched.length, 1)
+  assert.equal(launched[0].agent, 'antigravity')
+
+  // Snapshot auto-enriches generic title with real chat title & workspaceName
+  const snap = await worker.request('recover.snapshot', { refresh: false })
+  const orig = snap.sessions.find((s) => s.key === 'sess-real-1')
+  assert.equal(orig?.title, '商业银行环境升级至 v2.0')
+  assert.equal(orig?.workspaceName, '安全环境开发工作流')
+  assert.equal(snap.language, 'zh')
+
+  assert.deepEqual(worker.refusals, [])
+  await worker.deactivate()
+})

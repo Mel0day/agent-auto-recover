@@ -14,13 +14,14 @@ import {
   parseFilterPrompts,
   sanitizeHandoffExcerpt
 } from './detector'
-import type { RecoveryBackend, TranscriptSnapshot } from './orca-cli'
+import type { AgentListItem, RecoveryBackend, TranscriptSnapshot } from './orca-cli'
 import type {
   ActionResult,
   AutoRecoverSnapshot,
   EscalateMode,
   FailureCategory,
   FallbackTarget,
+  LanguagePref,
   RecoveryEventRecord,
   SessionHealthStatus,
   SessionTrackView
@@ -29,9 +30,28 @@ import type {
 export const STORAGE_KEY = 'auto-recover.state.v1'
 const MAX_HISTORY = 40
 const MAX_TRACKED_SESSIONS = 30
+const METADATA_REFRESH_INTERVAL_MS = 10_000
+
+const GENERIC_TITLES = new Set([
+  'antigravity',
+  'agy',
+  'claude',
+  'claude code',
+  'kimi',
+  'codex',
+  'grok',
+  'opencode',
+  'cursor',
+  'devin',
+  'zcode',
+  'qwen-code',
+  'unknown',
+  ''
+])
 
 export interface SessionTrackRecord {
   key: string
+  paneKey?: string
   sessionId?: string
   terminalId?: string
   workspaceId?: string
@@ -48,6 +68,7 @@ export interface SessionTrackRecord {
   triedTargets: string[]
   lastCategory?: FailureCategory
   lastReason?: string
+  lastSnippet?: string
   lastDigest?: string
   lastActionAt?: number
   updatedAt: number
@@ -60,6 +81,7 @@ export interface PersistedRecoverState {
 
 export interface AutoRecoverConfig {
   enabled: boolean
+  language: LanguagePref
   escalateMode: EscalateMode
   fallbackChain: FallbackTarget[]
   maxFilterRetries: number
@@ -99,6 +121,20 @@ function emptyState(): PersistedRecoverState {
   return { sessions: {}, history: [] }
 }
 
+function isGenericTitle(title?: string): boolean {
+  return GENERIC_TITLES.has((title ?? '').trim().toLowerCase())
+}
+
+function shortIdOf(key: string): string {
+  const cleaned = key.replace(/^structured-agent-session-|^antigravity_|^orca_session_id:/, '')
+  return cleaned.slice(0, 8)
+}
+
+function normalizeLanguage(raw: unknown): LanguagePref {
+  if (raw === 'zh' || raw === 'en' || raw === 'auto') return raw
+  return 'auto'
+}
+
 function shortHash(text: string): string {
   let h = 2166136261
   for (let i = 0; i < text.length; i++) {
@@ -111,6 +147,7 @@ function shortHash(text: string): string {
 export async function readConfig(orca: OrcaWorkerApi): Promise<AutoRecoverConfig> {
   const all = await orca.settings.get()
   const enabled = typeof all.enabled === 'boolean' ? all.enabled : true
+  const language = normalizeLanguage(all.language)
   const escalateMode = normalizeEscalateMode(all.escalateMode)
   const fallbackChain = parseFallbackChain(all.fallbackChain)
   const maxFilterRetries =
@@ -138,6 +175,7 @@ export async function readConfig(orca: OrcaWorkerApi): Promise<AutoRecoverConfig
 
   return {
     enabled,
+    language,
     escalateMode,
     fallbackChain,
     maxFilterRetries,
@@ -168,7 +206,6 @@ export async function loadState(orca: OrcaWorkerApi): Promise<PersistedRecoverSt
 }
 
 export async function saveState(orca: OrcaWorkerApi, state: PersistedRecoverState): Promise<void> {
-  // Keep newest tracked sessions bounded
   const entries = Object.values(state.sessions)
     .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0))
     .slice(0, MAX_TRACKED_SESSIONS)
@@ -184,6 +221,12 @@ export async function saveState(orca: OrcaWorkerApi, state: PersistedRecoverStat
 }
 
 function toView(rec: SessionTrackRecord): SessionTrackView {
+  const displayTitle = !isGenericTitle(rec.title)
+    ? rec.title
+    : rec.workspaceName
+      ? `${rec.workspaceName} (${shortIdOf(rec.key)})`
+      : `${rec.agent} (${shortIdOf(rec.key)})`
+
   return {
     key: rec.key,
     ...(rec.sessionId ? { sessionId: rec.sessionId } : {}),
@@ -191,7 +234,7 @@ function toView(rec: SessionTrackRecord): SessionTrackView {
     ...(rec.workspaceId ? { workspaceId: rec.workspaceId } : {}),
     ...(rec.workspaceName ? { workspaceName: rec.workspaceName } : {}),
     agent: rec.agent,
-    title: rec.title,
+    title: displayTitle,
     status: rec.muted ? 'muted' : rec.status,
     muted: rec.muted,
     filterRetries: rec.filterRetries,
@@ -200,6 +243,7 @@ function toView(rec: SessionTrackRecord): SessionTrackView {
     handoffCount: rec.handoffCount,
     ...(rec.lastCategory ? { lastCategory: rec.lastCategory } : {}),
     ...(rec.lastReason ? { lastReason: rec.lastReason } : {}),
+    ...(rec.lastSnippet ? { lastSnippet: rec.lastSnippet } : {}),
     ...(rec.lastActionAt !== undefined ? { lastActionAt: rec.lastActionAt } : {})
   }
 }
@@ -217,7 +261,6 @@ export function pickNextFallbackTarget(
     tried.add(currentAgent.toLowerCase())
   }
 
-  // Prefer the first target after current position in chain, then wrap around
   const currentIdx = chain.findIndex(
     (t) =>
       t.raw.toLowerCase() === currentKey.toLowerCase() ||
@@ -227,7 +270,10 @@ export function pickNextFallbackTarget(
   for (let i = 0; i < chain.length; i++) {
     const candidate = chain[(start + i) % chain.length]
     const candKey = candidate.raw.toLowerCase()
-    const sameBareAgent = !candidate.model && !currentModel && candidate.agent.toLowerCase() === currentAgent.toLowerCase()
+    const sameBareAgent =
+      !candidate.model &&
+      !currentModel &&
+      candidate.agent.toLowerCase() === currentAgent.toLowerCase()
     if (!tried.has(candKey) && !sameBareAgent) {
       return candidate
     }
@@ -281,6 +327,7 @@ export class AutoRecoverEngine {
   private readonly now: () => number
   private readonly sleep: (ms: number) => Promise<void>
   private readonly inFlight = new Set<string>()
+  private lastMetadataSyncAt = 0
 
   constructor(orca: OrcaWorkerApi, backend: RecoveryBackend, options: EngineOptions = {}) {
     this.orca = orca
@@ -295,54 +342,146 @@ export class AutoRecoverEngine {
         }))
   }
 
+  private mergeLiveAgents(
+    state: PersistedRecoverState,
+    agents: AgentListItem[],
+    importNew: boolean,
+    nowMs: number
+  ): boolean {
+    let changed = false
+    const bySession = new Map<string, AgentListItem>()
+    const byPane = new Map<string, AgentListItem>()
+
+    for (const a of agents) {
+      bySession.set(a.orcaSessionId, a)
+      if (a.paneKey) byPane.set(a.paneKey, a)
+    }
+
+    // 1. Enrich every existing tracked session with real title, workspaceName, agent, snippet
+    for (const rec of Object.values(state.sessions)) {
+      const match =
+        (rec.sessionId ? bySession.get(rec.sessionId) : undefined) ??
+        bySession.get(rec.key) ??
+        (rec.paneKey ? byPane.get(rec.paneKey) : undefined) ??
+        byPane.get(rec.key)
+      if (!match) continue
+
+      if (match.title && !isGenericTitle(match.title) && rec.title !== match.title) {
+        rec.title = match.title
+        changed = true
+      }
+      if (match.workspace && rec.workspaceName !== match.workspace) {
+        rec.workspaceName = match.workspace
+        changed = true
+      }
+      if (match.worktreeId && !rec.workspaceId) {
+        rec.workspaceId = match.worktreeId
+        changed = true
+      }
+      if (match.orcaSessionId && !rec.sessionId) {
+        rec.sessionId = match.orcaSessionId
+        changed = true
+      }
+      if (match.agent && (rec.agent === 'unknown' || !rec.agent)) {
+        rec.agent = match.agent
+        changed = true
+      }
+      if (match.lastAssistantMessage) {
+        const snippet = match.lastAssistantMessage.replace(/\s+/g, ' ').trim().slice(0, 100)
+        if (snippet && rec.lastSnippet !== snippet) {
+          rec.lastSnippet = snippet
+          changed = true
+        }
+      }
+    }
+
+    // 2. Optionally import newest active sessions when user hits Refresh
+    if (importNew) {
+      const sorted = [...agents].sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0)).slice(0, 12)
+      for (const a of sorted) {
+        if (state.sessions[a.orcaSessionId]) continue
+        // Avoid duplicating an existing entry matched by paneKey
+        const dupByPane = a.paneKey
+          ? Object.values(state.sessions).find((s) => s.paneKey === a.paneKey || s.key === a.paneKey)
+          : undefined
+        if (dupByPane) continue
+
+        state.sessions[a.orcaSessionId] = {
+          key: a.orcaSessionId,
+          sessionId: a.orcaSessionId,
+          ...(a.paneKey ? { paneKey: a.paneKey } : {}),
+          ...(a.worktreeId ? { workspaceId: a.worktreeId } : {}),
+          ...(a.workspace ? { workspaceName: a.workspace } : {}),
+          agent: a.agent,
+          title: a.title && !isGenericTitle(a.title) ? a.title : a.workspace || a.agent,
+          status: 'healthy',
+          muted: false,
+          filterRetries: 0,
+          apiRetries: 0,
+          freshRestartUsed: false,
+          handoffCount: 0,
+          triedTargets: [a.agent],
+          ...(a.lastAssistantMessage
+            ? { lastSnippet: a.lastAssistantMessage.replace(/\s+/g, ' ').trim().slice(0, 100) }
+            : {}),
+          updatedAt: a.updatedAt ?? nowMs
+        }
+        changed = true
+      }
+    }
+
+    return changed
+  }
+
   async getSnapshot(refreshLive = false): Promise<AutoRecoverSnapshot> {
     const nowMs = this.now()
     const [config, state] = await Promise.all([readConfig(this.orca), loadState(this.orca)])
     let error: string | undefined
 
-    if (refreshLive) {
+    // Auto-enrich sessions that only have generic titles (e.g. "antigravity") or missing workspace names
+    const needsEnrich = Object.values(state.sessions).some(
+      (s) => isGenericTitle(s.title) || !s.workspaceName
+    )
+    const shouldSync =
+      refreshLive ||
+      (needsEnrich && nowMs - this.lastMetadataSyncAt >= METADATA_REFRESH_INTERVAL_MS)
+
+    if (shouldSync) {
+      this.lastMetadataSyncAt = nowMs
       try {
         const agents = await this.backend.listAgents()
-        for (const a of agents.slice(0, 15)) {
-          const key = a.orcaSessionId
-          const existing = state.sessions[key]
-          if (!existing) {
-            state.sessions[key] = {
-              key,
-              sessionId: a.orcaSessionId,
-              ...(a.worktreeId ? { workspaceId: a.worktreeId } : {}),
-              ...(a.workspace ? { workspaceName: a.workspace } : {}),
-              agent: a.agent,
-              title: a.title || a.workspace || a.agent,
-              status: 'healthy',
-              muted: false,
-              filterRetries: 0,
-              apiRetries: 0,
-              freshRestartUsed: false,
-              handoffCount: 0,
-              triedTargets: [a.agent],
-              updatedAt: a.updatedAt ?? nowMs
-            }
-          } else {
-            if (a.title) existing.title = a.title
-            if (a.worktreeId && !existing.workspaceId) existing.workspaceId = a.worktreeId
-            if (a.workspace && !existing.workspaceName) existing.workspaceName = a.workspace
-            if (a.agent && existing.agent === 'unknown') existing.agent = a.agent
-          }
+        const changed = this.mergeLiveAgents(state, agents, refreshLive, nowMs)
+        if (changed) {
+          await saveState(this.orca, state)
         }
-        await saveState(this.orca, state)
       } catch (e) {
-        error = e instanceof Error ? e.message : String(e)
-        this.orca.log(`Live agent refresh skipped: ${error}`)
+        if (refreshLive) {
+          error = e instanceof Error ? e.message : String(e)
+        }
+        this.orca.log(`Live agent sync skipped: ${e instanceof Error ? e.message : String(e)}`)
       }
     }
 
+    // Sort: attention-needed sessions (tripped / retrying / handed_off) first, then newest updatedAt
+    const priority = (s: SessionTrackRecord): number => {
+      if (s.status === 'tripped') return 0
+      if (s.status === 'retrying') return 1
+      if (s.status === 'fresh_restarted' || s.status === 'handed_off') return 2
+      if (s.muted) return 4
+      return 3
+    }
+
     const sessions = Object.values(state.sessions)
-      .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0))
+      .sort((a, b) => {
+        const pd = priority(a) - priority(b)
+        if (pd !== 0) return pd
+        return (b.updatedAt ?? 0) - (a.updatedAt ?? 0)
+      })
       .map(toView)
 
     const snapshot: AutoRecoverSnapshot = {
       enabled: config.enabled,
+      language: config.language,
       escalateMode: config.escalateMode,
       fallbackChain: config.fallbackChain,
       maxFilterRetries: config.maxFilterRetries,
@@ -358,7 +497,7 @@ export class AutoRecoverEngine {
   }
 
   async broadcastSnapshot(snapshot?: AutoRecoverSnapshot): Promise<AutoRecoverSnapshot> {
-    const snap = snapshot ?? (await this.getSnapshot())
+    const snap = snapshot ?? (await this.getSnapshot(false))
     this.orca.panels.post('recover.updated', snap)
     return snap
   }
@@ -419,7 +558,6 @@ export class AutoRecoverEngine {
         })) as { accepted?: boolean }
         if (res?.accepted !== false) return { ok: true }
       } catch (e) {
-        // Fall through to chat send if sessionId is present
         if (!rec.sessionId) {
           return { ok: false, error: e instanceof Error ? e.message : String(e) }
         }
@@ -445,17 +583,19 @@ export class AutoRecoverEngine {
     const nowMs = this.now()
     const [config, state] = await Promise.all([readConfig(this.orca), loadState(this.orca)])
 
-    // Ensure session record exists
     const existing = state.sessions[key]
     const inferredAgent = inferAgentName(event.title, existing?.agent)
     const workspaceId = event.workspaceListId || event.workspaceId || existing?.workspaceId
+    const incomingGoodTitle = event.title && !isGenericTitle(event.title) ? event.title : undefined
+
     const rec: SessionTrackRecord = existing ?? {
       key,
+      paneKey: event.paneKey,
       ...(event.sessionId ? { sessionId: event.sessionId } : {}),
       ...(event.terminalId ? { terminalId: event.terminalId } : {}),
       ...(workspaceId ? { workspaceId } : {}),
       agent: inferredAgent,
-      title: event.title || inferredAgent,
+      title: incomingGoodTitle || event.title || inferredAgent,
       status: 'healthy',
       muted: false,
       filterRetries: 0,
@@ -466,14 +606,14 @@ export class AutoRecoverEngine {
       updatedAt: nowMs
     }
 
+    if (event.paneKey) rec.paneKey = event.paneKey
     if (event.sessionId) rec.sessionId = event.sessionId
     if (event.terminalId) rec.terminalId = event.terminalId
     if (workspaceId) rec.workspaceId = workspaceId
-    if (event.title) rec.title = event.title
+    if (incomingGoodTitle) rec.title = incomingGoodTitle
     rec.updatedAt = nowMs
     state.sessions[key] = rec
 
-    // When session transitions cleanly to working, record state and stop
     if (event.state === 'working') {
       if (rec.status === 'retrying') {
         rec.status = 'healthy'
@@ -503,7 +643,6 @@ export class AutoRecoverEngine {
 
     this.inFlight.add(key)
     try {
-      // Gather evidence from terminal output and/or native chat transcript
       let tailText = ''
       let transcript: TranscriptSnapshot | null = null
       let fromErrorFrame = false
@@ -530,6 +669,9 @@ export class AutoRecoverEngine {
           if (transcript.tailText) {
             tailText = tailText ? `${tailText}\n${transcript.tailText}` : transcript.tailText
           }
+          if (isGenericTitle(rec.title) && transcript.firstUserTask) {
+            rec.title = transcript.firstUserTask.replace(/\s+/g, ' ').trim().slice(0, 48)
+          }
         }
       }
 
@@ -541,7 +683,6 @@ export class AutoRecoverEngine {
       })
 
       if (detection.category === 'none') {
-        // Successful normal completion — reset transient retry counters if it finished cleanly
         if (event.mainAgent?.outcome === 'success' && (rec.apiRetries > 0 || rec.filterRetries > 0)) {
           rec.apiRetries = 0
           rec.filterRetries = 0
@@ -554,7 +695,6 @@ export class AutoRecoverEngine {
         return { handled: false, action: 'no_failure_detected' }
       }
 
-      // Dedupe identical failure digest within 3x cooldown window
       const digest = shortHash(`${detection.category}|${detection.reason}|${detection.matchedSnippet}`)
       if (rec.lastDigest === digest && rec.lastActionAt && nowMs - rec.lastActionAt < config.cooldownMs * 3) {
         await saveState(this.orca, state)
@@ -564,7 +704,6 @@ export class AutoRecoverEngine {
       rec.lastCategory = detection.category
       rec.lastReason = detection.reason
 
-      // Quota exhaustion: yield by default to Account Failover unless user opted into direct handoff
       if (detection.category === 'quota') {
         if (!config.handoffOnQuota) {
           rec.lastActionAt = nowMs
@@ -584,7 +723,6 @@ export class AutoRecoverEngine {
         return this.escalateSession(rec, state, config, detection.category, detection.reason, transcript)
       }
 
-      // L1: In-place retry check
       const isFilter = detection.category === 'safety_filter'
       const currentCount = isFilter ? rec.filterRetries : rec.apiRetries
       const maxRetries = isFilter ? config.maxFilterRetries : config.maxApiRetries
@@ -608,6 +746,20 @@ export class AutoRecoverEngine {
         rec.updatedAt = actionAt
 
         if (!sendRes.ok) {
+          // If in-place send failed (e.g. crashed chat process), automatically escalate to L2!
+          this.orca.log(
+            `[${rec.title}] In-place send failed (${sendRes.error ?? 'unknown'}); escalating to fresh/fallback...`
+          )
+          if (config.escalateMode !== 'notify-only' && rec.workspaceId) {
+            return this.escalateSession(
+              rec,
+              state,
+              config,
+              detection.category,
+              `${detection.reason} (send_error)`,
+              transcript
+            )
+          }
           state.history.push({
             at: actionAt,
             sessionKey: key,
@@ -653,7 +805,6 @@ export class AutoRecoverEngine {
         return { handled: true, action: 'retried_in_place' }
       }
 
-      // L2 / L3: Retries exhausted -> escalate (fresh restart once -> fallback chain -> circuit breaker)
       return this.escalateSession(rec, state, config, detection.category, detection.reason, transcript)
     } finally {
       this.inFlight.delete(key)
@@ -679,7 +830,6 @@ export class AutoRecoverEngine {
         : 'fallback-only'
       : config.escalateMode
 
-    // Mode: notify-only -> trip circuit breaker directly
     if (effectiveMode === 'notify-only' || !rec.workspaceId) {
       return this.tripCircuitBreaker(
         rec,
@@ -692,10 +842,9 @@ export class AutoRecoverEngine {
       )
     }
 
-    // L2a: Fresh-context restart with the SAME model once (when mode is fresh-then-fallback and not yet used)
     if (
-      (forcedMode === 'fresh' ||
-        (effectiveMode === 'fresh-then-fallback' && !rec.freshRestartUsed && category !== 'quota'))
+      forcedMode === 'fresh' ||
+      (effectiveMode === 'fresh-then-fallback' && !rec.freshRestartUsed && category !== 'quota')
     ) {
       const prompt = buildHandoffPrompt({
         mode: 'fresh',
@@ -717,7 +866,6 @@ export class AutoRecoverEngine {
         rec.freshRestartUsed = true
         rec.status = 'fresh_restarted'
 
-        // Pre-seed the child session record so it inherits freshRestartUsed=true and triedTargets!
         const childKey = launched.sessionId || launched.terminalId
         if (childKey) {
           state.sessions[childKey] = {
@@ -735,7 +883,12 @@ export class AutoRecoverEngine {
             apiRetries: 0,
             freshRestartUsed: true,
             handoffCount: rec.handoffCount,
-            triedTargets: [...new Set([...rec.triedTargets, rec.model ? `${rec.agent}:${rec.model}` : rec.agent])],
+            triedTargets: [
+              ...new Set([
+                ...rec.triedTargets,
+                rec.model ? `${rec.agent}:${rec.model}` : rec.agent
+              ])
+            ],
             updatedAt: nowMs
           }
         }
@@ -767,7 +920,6 @@ export class AutoRecoverEngine {
       }
     }
 
-    // L2b: Cross-model fallback chain handoff (Gemini -> Kimi -> DeepSeek)
     const nextTarget = pickNextFallbackTarget(
       config.fallbackChain,
       rec.agent,
@@ -803,7 +955,13 @@ export class AutoRecoverEngine {
       })
       rec.status = 'handed_off'
       rec.handoffCount += 1
-      const nextTried = [...new Set([...rec.triedTargets, rec.model ? `${rec.agent}:${rec.model}` : rec.agent, nextTarget.raw])]
+      const nextTried = [
+        ...new Set([
+          ...rec.triedTargets,
+          rec.model ? `${rec.agent}:${rec.model}` : rec.agent,
+          nextTarget.raw
+        ])
+      ]
       rec.triedTargets = nextTried
 
       const childKey = launched.sessionId || launched.terminalId
@@ -821,7 +979,6 @@ export class AutoRecoverEngine {
           muted: false,
           filterRetries: 0,
           apiRetries: 0,
-          // Child on a brand new model gets fresh context already; next failure skips directly to next fallback
           freshRestartUsed: true,
           handoffCount: rec.handoffCount,
           triedTargets: nextTried,
@@ -895,6 +1052,12 @@ export class AutoRecoverEngine {
   async setEnabled(enabled: boolean): Promise<AutoRecoverSnapshot> {
     await this.orca.settings.set('enabled', enabled)
     this.orca.log(`Agent Auto-Recover ${enabled ? 'enabled' : 'paused'}`)
+    return this.broadcastSnapshot()
+  }
+
+  async setLanguage(language: LanguagePref): Promise<AutoRecoverSnapshot> {
+    const next = normalizeLanguage(language)
+    await this.orca.settings.set('language', next)
     return this.broadcastSnapshot()
   }
 

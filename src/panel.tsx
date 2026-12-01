@@ -1,5 +1,6 @@
 // Native Orca TSX components sidebar panel for Agent Auto-Recover.
-// Zero build step: Orca transpiles this module directly.
+// Supports bilingual UI (Simplified Chinese & English) with auto-detection from
+// Orca's locale (`env.locale`) and one-click language switching in the header.
 
 import {
   atom,
@@ -8,6 +9,7 @@ import {
   Card,
   Collapsible,
   EmptyState,
+  env,
   Heading,
   IconButton,
   List,
@@ -24,10 +26,18 @@ import {
   Text,
   type PanelContext
 } from 'orca'
+import {
+  formatAgentDisplay,
+  formatReason,
+  formatStatusBadge,
+  resolveLang,
+  t,
+  type ResolvedLang
+} from './i18n'
 import type {
   AutoRecoverSnapshot,
+  LanguagePref,
   RecoveryEventRecord,
-  SessionHealthStatus,
   SessionTrackView
 } from './protocol'
 
@@ -52,6 +62,19 @@ async function setEnabled(enabled: boolean): Promise<void> {
   set(busyAtom, true)
   try {
     const snap = await plugin.request('recover.setEnabled', { enabled })
+    set(snapshotAtom, snap)
+    set(bannerAtom, null)
+  } catch (e) {
+    set(bannerAtom, e instanceof Error ? e.message : String(e))
+  } finally {
+    set(busyAtom, false)
+  }
+}
+
+async function switchLanguage(next: LanguagePref): Promise<void> {
+  set(busyAtom, true)
+  try {
+    const snap = await plugin.request('recover.setLanguage', { language: next })
     set(snapshotAtom, snap)
     set(bannerAtom, null)
   } catch (e) {
@@ -87,12 +110,12 @@ async function triggerHandoff(sessionKey: string, mode: 'fresh' | 'fallback'): P
   }
 }
 
-async function resetSession(sessionKey: string): Promise<void> {
+async function resetSession(sessionKey: string, lang: ResolvedLang): Promise<void> {
   set(busyAtom, true)
   try {
     const snap = await plugin.request('recover.resetSession', { sessionKey })
     set(snapshotAtom, snap)
-    set(bannerAtom, 'Session recovery state reset.')
+    set(bannerAtom, t(lang).bannerResetSession)
   } catch (e) {
     set(bannerAtom, e instanceof Error ? e.message : String(e))
   } finally {
@@ -100,12 +123,12 @@ async function resetSession(sessionKey: string): Promise<void> {
   }
 }
 
-async function resetAll(): Promise<void> {
+async function resetAll(lang: ResolvedLang): Promise<void> {
   set(busyAtom, true)
   try {
     const snap = await plugin.request('recover.resetAll', {})
     set(snapshotAtom, snap)
-    set(bannerAtom, 'All circuit breakers cleared.')
+    set(bannerAtom, t(lang).bannerResetAll)
   } catch (e) {
     set(bannerAtom, e instanceof Error ? e.message : String(e))
   } finally {
@@ -122,36 +145,24 @@ export function setup(ctx: PanelContext): void {
   void refreshSnapshot(false)
 }
 
-function statusBadge(
-  status: SessionHealthStatus
-): { label: string; tone: 'success' | 'warning' | 'danger' | 'accent' | 'neutral' } {
-  switch (status) {
-    case 'retrying':
-      return { label: 'Retrying', tone: 'warning' }
-    case 'fresh_restarted':
-      return { label: 'Fresh Restart', tone: 'accent' }
-    case 'handed_off':
-      return { label: 'Handed Off', tone: 'accent' }
-    case 'tripped':
-      return { label: 'Tripped', tone: 'danger' }
-    case 'muted':
-      return { label: 'Muted', tone: 'neutral' }
-    default:
-      return { label: 'Healthy', tone: 'success' }
-  }
-}
-
 function SessionCard(props: {
   session: SessionTrackView
   maxFilterRetries: number
   maxApiRetries: number
   busy: boolean
+  lang: ResolvedLang
 }) {
-  const { session, maxFilterRetries, maxApiRetries, busy } = props
-  const badge = statusBadge(session.status)
-  const retrySummary = `Filter ${session.filterRetries}/${maxFilterRetries} · API ${session.apiRetries}/${maxApiRetries}${
-    session.freshRestartUsed ? ' · Fresh used' : ''
-  }`
+  const { session, maxFilterRetries, maxApiRetries, busy, lang } = props
+  const copy = t(lang)
+  const badge = formatStatusBadge(session.status, lang)
+  const agentName = formatAgentDisplay(session.agent)
+  const retryText = copy.retryStats(
+    session.filterRetries,
+    maxFilterRetries,
+    session.apiRetries,
+    maxApiRetries,
+    session.freshRestartUsed
+  )
 
   return (
     <Card title={session.title}>
@@ -159,7 +170,7 @@ function SessionCard(props: {
         <Row justify="between" align="center">
           <Row gap="xs" align="center">
             <Badge tone={badge.tone}>{badge.label}</Badge>
-            <Badge tone="neutral">{session.agent}</Badge>
+            <Badge tone="neutral">{agentName}</Badge>
           </Row>
           {session.lastActionAt ? (
             <Text size="xs" muted>
@@ -168,14 +179,24 @@ function SessionCard(props: {
           ) : null}
         </Row>
 
-        <Text size="xs" muted>
-          {session.workspaceName ? `${session.workspaceName} · ` : ''}
-          {retrySummary}
-        </Text>
+        {session.workspaceName ? (
+          <Text size="xs" muted>
+            {session.workspaceName} · {retryText}
+          </Text>
+        ) : (
+          <Text size="xs" muted>
+            {retryText}
+          </Text>
+        )}
 
         {session.lastReason ? (
           <Text size="xs" tone={session.status === 'tripped' ? 'danger' : 'warning'}>
-            Last trigger: {session.lastReason}
+            {copy.lastTriggerPrefix}
+            {formatReason(session.lastReason, lang)}
+          </Text>
+        ) : session.lastSnippet ? (
+          <Text size="xs" muted>
+            {session.lastSnippet}
           </Text>
         ) : null}
 
@@ -186,16 +207,16 @@ function SessionCard(props: {
             disabled={busy}
             onPress={() => toggleMute(session.key, !session.muted)}
           >
-            {session.muted ? 'Unmute' : 'Mute'}
+            {session.muted ? copy.btnUnmute : copy.btnMute}
           </Button>
-          {session.status !== 'healthy' ? (
+          {session.status !== 'healthy' && session.status !== 'muted' ? (
             <Button
               size="xs"
               variant="ghost"
               disabled={busy}
-              onPress={() => resetSession(session.key)}
+              onPress={() => resetSession(session.key, lang)}
             >
-              Reset
+              {copy.btnReset}
             </Button>
           ) : null}
           {session.workspaceId ? (
@@ -206,7 +227,7 @@ function SessionCard(props: {
               disabled={busy}
               onPress={() => triggerHandoff(session.key, 'fallback')}
             >
-              Handoff
+              {copy.btnHandoff}
             </Button>
           ) : null}
         </Row>
@@ -215,16 +236,17 @@ function SessionCard(props: {
   )
 }
 
-function HistorySection(props: { history: RecoveryEventRecord[] }) {
-  const { history } = props
+function HistorySection(props: { history: RecoveryEventRecord[]; lang: ResolvedLang }) {
+  const { history, lang } = props
   if (history.length === 0) return null
+  const copy = t(lang)
   return (
-    <Collapsible title={`Recent recovery events (${history.length})`} defaultOpen={false}>
-      <List label="Recent recovery events">
+    <Collapsible title={copy.historyTitle(history.length)} defaultOpen={false}>
+      <List label={copy.historyListLabel}>
         {history.slice(0, 12).map((item, idx) => (
           <ListItem
             key={`${item.at}-${idx}`}
-            title={`${item.title} (${item.action})`}
+            title={`${item.title} · ${copy.actionLabels[item.action]}`}
             description={item.detail}
             icon={
               item.action === 'tripped' || item.action === 'error'
@@ -248,12 +270,15 @@ export default function Panel() {
   const snap = read(snapshotAtom)
   const busy = read(busyAtom)
   const banner = read(bannerAtom)
+  const hostLocale = env.locale
+  const lang = resolveLang(snap?.language ?? 'auto', hostLocale)
+  const copy = t(lang)
 
   if (!snap) {
     if (banner) {
       return (
         <Stack gap="md">
-          <Heading level={2}>Agent Auto-Recover</Heading>
+          <Heading level={2}>{copy.appTitle}</Heading>
           <Card>
             <Text size="xs" tone="danger">
               {banner}
@@ -264,63 +289,81 @@ export default function Panel() {
     }
     return (
       <Stack gap="md" align="center">
-        <Spinner label="Loading Auto-Recover state..." />
+        <Spinner label={copy.loading} />
       </Stack>
     )
   }
 
+  const nextLang: LanguagePref = lang === 'zh' ? 'en' : 'zh'
   const trippedCount = snap.sessions.filter((s) => s.status === 'tripped').length
-  const chainText = snap.fallbackChain.map((t) => t.label).join(' -> ')
-  const modeLabel =
-    snap.escalateMode === 'fresh-then-fallback'
-      ? 'Fresh 1x -> Fallback'
-      : snap.escalateMode === 'fallback-only'
-        ? 'Direct Fallback'
-        : 'Notify Only'
+  const chainText = snap.fallbackChain.map((item) => item.label).join(' → ')
+
+  const attentionSessions = snap.sessions.filter(
+    (s) =>
+      s.status === 'tripped' ||
+      s.status === 'retrying' ||
+      s.status === 'fresh_restarted' ||
+      s.status === 'handed_off'
+  )
+  const quietSessions = snap.sessions.filter(
+    (s) => s.status === 'healthy' || s.status === 'muted'
+  )
 
   return (
     <Stack gap="md">
       <Row justify="between" align="center">
         <Row gap="xs" align="center">
-          <Heading level={2}>Agent Auto-Recover</Heading>
+          <Heading level={2}>{copy.appTitle}</Heading>
           <Badge tone={snap.enabled ? 'success' : 'neutral'}>
-            {snap.enabled ? 'Active' : 'Paused'}
+            {snap.enabled ? copy.active : copy.paused}
           </Badge>
         </Row>
-        <IconButton
-          icon="refresh"
-          label="Refresh sessions"
-          tooltip="Sync live Orca sessions"
-          size="sm"
-          variant="ghost"
-          disabled={busy}
-          onPress={() => refreshSnapshot(true)}
-        />
+        <Row gap="xs" align="center">
+          <Button
+            size="xs"
+            variant="ghost"
+            disabled={busy}
+            onPress={() => switchLanguage(nextLang)}
+          >
+            {copy.langSwitchLabel}
+          </Button>
+          <IconButton
+            icon="refresh"
+            label={copy.refreshLabel}
+            tooltip={copy.refreshTooltip}
+            size="sm"
+            variant="ghost"
+            disabled={busy}
+            onPress={() => refreshSnapshot(true)}
+          />
+        </Row>
       </Row>
+
+      <Text size="xs" muted>
+        {copy.subtitle}
+      </Text>
 
       <Row justify="between" align="center">
         <Switch
-          label="Auto-recover stalled sessions"
+          label={copy.masterSwitch}
           checked={snap.enabled}
           disabled={busy}
           onChange={setEnabled}
         />
         {trippedCount > 0 ? (
-          <Button size="xs" variant="ghost" disabled={busy} onPress={resetAll}>
-            Reset ({trippedCount})
+          <Button size="xs" variant="ghost" disabled={busy} onPress={() => resetAll(lang)}>
+            {copy.resetAllBtn(trippedCount)}
           </Button>
         ) : null}
       </Row>
 
-      <Card title="Escalation Policy">
+      <Card title={copy.policyCardTitle}>
         <Stack gap="xs">
-          <Row gap="xs" align="center">
-            <Badge tone="accent">{modeLabel}</Badge>
-            <Text size="xs" muted>
-              Filter {snap.maxFilterRetries}x · API {snap.maxApiRetries}x
-            </Text>
-          </Row>
-          <Text size="xs">{chainText || 'No fallback chain configured'}</Text>
+          <Text size="xs">{copy.policyStep1(snap.maxFilterRetries, snap.maxApiRetries)}</Text>
+          <Text size="xs">{copy.policyStep2(snap.escalateMode)}</Text>
+          <Text size="xs" muted>
+            {copy.policyStep3(chainText)}
+          </Text>
         </Stack>
       </Card>
 
@@ -333,31 +376,55 @@ export default function Panel() {
       ) : null}
 
       {snap.sessions.length === 0 ? (
-        <EmptyState
-          icon="zap"
-          title="No tracked sessions yet"
-          description="Agent Auto-Recover watches agent.status.changed automatically. Click Refresh to import active sessions, or wait for any session to emit a status event."
-        />
+        <EmptyState icon="zap" title={copy.emptyTitle} description={copy.emptyDesc} />
       ) : (
         <Stack gap="sm">
-          {snap.sessions.slice(0, 12).map((session) => (
-            <SessionCard
-              key={session.key}
-              session={session}
-              maxFilterRetries={snap.maxFilterRetries}
-              maxApiRetries={snap.maxApiRetries}
-              busy={busy}
-            />
-          ))}
+          {attentionSessions.length > 0 ? (
+            <Stack gap="xs">
+              <Text size="xs" muted>
+                {copy.attentionSectionTitle(attentionSessions.length)}
+              </Text>
+              {attentionSessions.map((session) => (
+                <SessionCard
+                  key={session.key}
+                  session={session}
+                  maxFilterRetries={snap.maxFilterRetries}
+                  maxApiRetries={snap.maxApiRetries}
+                  busy={busy}
+                  lang={lang}
+                />
+              ))}
+            </Stack>
+          ) : null}
+
+          {quietSessions.length > 0 ? (
+            <Collapsible
+              title={copy.watchingSectionTitle(quietSessions.length)}
+              defaultOpen={attentionSessions.length === 0}
+            >
+              <Stack gap="xs">
+                {quietSessions.slice(0, 6).map((session) => (
+                  <SessionCard
+                    key={session.key}
+                    session={session}
+                    maxFilterRetries={snap.maxFilterRetries}
+                    maxApiRetries={snap.maxApiRetries}
+                    busy={busy}
+                    lang={lang}
+                  />
+                ))}
+              </Stack>
+            </Collapsible>
+          ) : null}
         </Stack>
       )}
 
       <Separator />
 
-      <HistorySection history={snap.history} />
+      <HistorySection history={snap.history} lang={lang} />
 
       <Text muted size="xs">
-        Yields 5h/7d quota errors to Account Failover by default. Retries safety-filter false positives with escalating neutral engineering prompts, restarts once cleanly, then hands off down your fallback chain.
+        {copy.footerNote}
       </Text>
     </Stack>
   )

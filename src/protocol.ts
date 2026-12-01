@@ -2,6 +2,8 @@
 
 export type EscalateMode = 'fresh-then-fallback' | 'fallback-only' | 'notify-only'
 
+export type LanguagePref = 'auto' | 'zh' | 'en'
+
 export type FailureCategory = 'safety_filter' | 'api_error' | 'quota' | 'none'
 
 export type SessionHealthStatus =
@@ -36,6 +38,7 @@ export interface SessionTrackView {
   handoffCount: number
   lastCategory?: FailureCategory
   lastReason?: string
+  lastSnippet?: string
   lastActionAt?: number
 }
 
@@ -58,6 +61,7 @@ export interface RecoveryEventRecord {
 
 export interface AutoRecoverSnapshot {
   enabled: boolean
+  language: LanguagePref
   escalateMode: EscalateMode
   fallbackChain: FallbackTarget[]
   maxFilterRetries: number
@@ -82,6 +86,10 @@ declare module 'orca' {
     }
     'recover.setEnabled': {
       input: { enabled: boolean }
+      output: AutoRecoverSnapshot
+    }
+    'recover.setLanguage': {
+      input: { language: LanguagePref }
       output: AutoRecoverSnapshot
     }
     'recover.toggleMute': {

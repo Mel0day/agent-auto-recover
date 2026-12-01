@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "agent-auto-recover",
   "name": "Agent Auto-Recover",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Zero-polling automatic recovery for stalled AI coding sessions: detects API disconnects and false-positive safety filter blocks across Gemini, Kimi, Claude, GLM, DeepSeek, and Codex, retries with escalating neutral prompts, restarts once with a fresh context, then hands off down your fallback model chain.",
   "author": {
     "name": "Mel0day",
@@ -68,6 +68,18 @@
         "description": "Automatically send recovery prompts and escalate stalled sessions on API errors or false-positive safety filter blocks.",
         "type": "boolean",
         "default": true
+      },
+      {
+        "key": "language",
+        "title": "Panel language / 界面语言",
+        "description": "Choose Auto (follow Orca UI language), Simplified Chinese (zh), or English (en).",
+        "type": "string",
+        "enum": [
+          "auto",
+          "zh",
+          "en"
+        ],
+        "default": "auto"
       },
       {
         "key": "escalateMode",

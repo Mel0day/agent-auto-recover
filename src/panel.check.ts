@@ -79,6 +79,9 @@ export default defineCheck({
     }
   },
   trippedBreaker: {
+    settings: {
+      language: 'zh'
+    },
     storage: {
       __previewData: { agents: [] },
       [STORAGE_KEY]: {

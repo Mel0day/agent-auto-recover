@@ -17,7 +17,7 @@ When an AI agent stops mid-task due to transient API/network errors (`ECONNRESET
 ## Features
 
 - **Both Chat & Terminal Agents**: Reads native Orca chat transcripts (`orca agent read`) and terminal panes (`terminal.read`), sending prompts via `terminal.sendText` or `orca terminal send`.
-- **Native Sidebar Control Panel & Status Bar**: Toggle recovery on/off globally, inspect active escalation policy & fallback chain, mute/unmute individual sessions, trigger a one-click manual model handoff, reset tripped circuit breakers, and browse recent recovery events.
+- **Native Sidebar Control Panel & Status Bar**: Bilingual **Simplified Chinese / English** UI (auto-detects Orca locale with one-click `中文 / EN` switching in the header), clearly separating active recoveries from monitored sessions with real conversation titles and workspace names. Toggle recovery on/off globally, mute/unmute individual sessions, trigger a one-click manual model handoff, reset tripped circuit breakers, and browse recent recovery events.
 - **Fully Customizable**: Edit retry prompts, escalating rephrase templates, custom regex rules (`filter:<regex>` / `api:<regex>`), backoff timings, escalation mode (`fresh-then-fallback`, `fallback-only`, `notify-only`), and your ordered fallback chain (`<agent>` or `<agent>:<model>`).
 
 ## Installation
