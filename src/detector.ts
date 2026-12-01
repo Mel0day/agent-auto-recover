@@ -54,8 +54,20 @@ const SAFETY_FILTER_RULES: PatternRule[] = [
   }
 ]
 
-// 3. Transient API, network, overload, and stream-drop patterns
+// 3. Transient API, network, overload, executor, and stream-drop patterns
 const API_ERROR_RULES: PatternRule[] = [
+  {
+    category: 'api_error',
+    reason: 'executor_or_model_error',
+    regex:
+      /failed to construct executor|unknown model key\b|MODEL_PLACEHOLDER_[A-Z0-9_]+|model not found|executor (?:failed|crashed|error)|failed to initialize (?:executor|model|agent)/i
+  },
+  {
+    category: 'api_error',
+    reason: 'runtime_warning_banner',
+    regex:
+      /(?:^|\n)\s*⚠\uFE0F?\s+(?:failed to|error\b|unknown\b|unable to|could not|cannot\b|timeout|timed out|request failed|stream|connection|unexpected|internal|model\b|executor\b|cancelled|aborted)/i
+  },
   {
     category: 'api_error',
     reason: 'provider_response_failed',

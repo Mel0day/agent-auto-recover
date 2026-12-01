@@ -14,7 +14,12 @@ import {
   parseFilterPrompts,
   sanitizeHandoffExcerpt
 } from './detector'
-import type { AgentListItem, RecoveryBackend, TranscriptSnapshot } from './orca-cli'
+import {
+  extractOrcaSessionIdFromPaneKey,
+  type AgentListItem,
+  type RecoveryBackend,
+  type TranscriptSnapshot
+} from './orca-cli'
 import type {
   ActionResult,
   AutoRecoverSnapshot,
@@ -197,10 +202,29 @@ export async function loadState(orca: OrcaWorkerApi): Promise<PersistedRecoverSt
     return emptyState()
   }
   const rec = raw as Record<string, unknown>
-  const sessions =
+  const rawSessions =
     rec.sessions && typeof rec.sessions === 'object' && !Array.isArray(rec.sessions)
       ? (rec.sessions as Record<string, SessionTrackRecord>)
       : {}
+  // Migrate any legacy records keyed by provider sessionId instead of canonical Orca sessionId from paneKey
+  const sessions: Record<string, SessionTrackRecord> = {}
+  for (const [oldKey, s] of Object.entries(rawSessions)) {
+    const canonicalId = extractOrcaSessionIdFromPaneKey(s.paneKey)
+    const targetKey = canonicalId || oldKey
+    const migrated: SessionTrackRecord = canonicalId
+      ? { ...s, key: targetKey, sessionId: canonicalId }
+      : { ...s, key: targetKey }
+    const existing = sessions[targetKey]
+    if (!existing || (migrated.updatedAt ?? 0) >= (existing.updatedAt ?? 0)) {
+      sessions[targetKey] = existing
+        ? {
+            ...existing,
+            ...migrated,
+            muted: existing.muted || migrated.muted
+          }
+        : migrated
+    }
+  }
   const history = Array.isArray(rec.history) ? (rec.history as RecoveryEventRecord[]) : []
   return { sessions, history }
 }
@@ -378,11 +402,11 @@ export class AutoRecoverEngine {
         rec.workspaceId = match.worktreeId
         changed = true
       }
-      if (match.orcaSessionId && !rec.sessionId) {
+      if (match.orcaSessionId && rec.sessionId !== match.orcaSessionId) {
         rec.sessionId = match.orcaSessionId
         changed = true
       }
-      if (match.agent && (rec.agent === 'unknown' || !rec.agent)) {
+      if (match.agent && match.agent !== 'unknown' && rec.agent !== match.agent) {
         rec.agent = match.agent
         changed = true
       }
@@ -577,13 +601,29 @@ export class AutoRecoverEngine {
   }
 
   async handleAgentStatus(event: StatusEventInput): Promise<{ handled: boolean; action: string }> {
-    const key = event.sessionId || event.terminalId || event.paneKey
+    // Prefer canonical Orca session ID embedded in structured chat paneKey
+    // (`structured-agent-session-<orcaSessionId>:<tabId>`) because `event.sessionId`
+    // in `agent.status.changed` is often the provider's internal conversation ID,
+    // which `orca agent read` / `orca orchestration send` cannot address.
+    const paneOrcaSessionId = extractOrcaSessionIdFromPaneKey(event.paneKey)
+    const key = paneOrcaSessionId || event.terminalId || event.sessionId || event.paneKey
     if (!key) return { handled: false, action: 'no_key' }
 
     const nowMs = this.now()
     const [config, state] = await Promise.all([readConfig(this.orca), loadState(this.orca)])
 
-    const existing = state.sessions[key]
+    let existing = state.sessions[key]
+    if (!existing && event.paneKey) {
+      const legacy = Object.values(state.sessions).find((s) => s.paneKey === event.paneKey)
+      if (legacy) {
+        delete state.sessions[legacy.key]
+        existing = { ...legacy, key }
+      }
+    }
+    const resolvedSessionId =
+      paneOrcaSessionId ||
+      (!event.paneKey?.startsWith('structured-agent-session-') ? event.sessionId : undefined) ||
+      existing?.sessionId
     const inferredAgent = inferAgentName(event.title, existing?.agent)
     const workspaceId = event.workspaceListId || event.workspaceId || existing?.workspaceId
     const incomingGoodTitle = event.title && !isGenericTitle(event.title) ? event.title : undefined
@@ -591,7 +631,7 @@ export class AutoRecoverEngine {
     const rec: SessionTrackRecord = existing ?? {
       key,
       paneKey: event.paneKey,
-      ...(event.sessionId ? { sessionId: event.sessionId } : {}),
+      ...(resolvedSessionId ? { sessionId: resolvedSessionId } : {}),
       ...(event.terminalId ? { terminalId: event.terminalId } : {}),
       ...(workspaceId ? { workspaceId } : {}),
       agent: inferredAgent,
@@ -607,7 +647,7 @@ export class AutoRecoverEngine {
     }
 
     if (event.paneKey) rec.paneKey = event.paneKey
-    if (event.sessionId) rec.sessionId = event.sessionId
+    if (resolvedSessionId) rec.sessionId = resolvedSessionId
     if (event.terminalId) rec.terminalId = event.terminalId
     if (workspaceId) rec.workspaceId = workspaceId
     if (incomingGoodTitle) rec.title = incomingGoodTitle
@@ -663,16 +703,33 @@ export class AutoRecoverEngine {
 
       if (rec.sessionId) {
         transcript = await this.backend.readTranscript(rec.sessionId, 12)
-        if (transcript) {
-          if (transcript.agent) rec.agent = transcript.agent
-          if (transcript.hasErrorEntry) fromErrorFrame = true
-          if (transcript.tailText) {
-            tailText = tailText ? `${tailText}\n${transcript.tailText}` : transcript.tailText
+      }
+      if (!transcript && rec.paneKey && !rec.terminalId) {
+        try {
+          const agents = await this.backend.listAgents()
+          const match = agents.find((a) => a.paneKey === rec.paneKey)
+          if (match?.orcaSessionId && match.orcaSessionId !== rec.sessionId) {
+            rec.sessionId = match.orcaSessionId
+            if (match.title && !isGenericTitle(match.title)) rec.title = match.title
+            if (match.workspace) rec.workspaceName = match.workspace
+            if (match.agent) rec.agent = match.agent
+            transcript = await this.backend.readTranscript(rec.sessionId, 12)
           }
-          if (isGenericTitle(rec.title) && transcript.firstUserTask) {
-            rec.title = transcript.firstUserTask.replace(/\s+/g, ' ').trim().slice(0, 48)
-          }
+        } catch {
+          // Ignore fallback discovery failure
         }
+      }
+      if (transcript) {
+        if (transcript.agent) rec.agent = transcript.agent
+        if (transcript.hasErrorEntry) fromErrorFrame = true
+        if (transcript.tailText) {
+          tailText = tailText ? `${tailText}\n${transcript.tailText}` : transcript.tailText
+        }
+        if (isGenericTitle(rec.title) && transcript.firstUserTask) {
+          rec.title = transcript.firstUserTask.replace(/\s+/g, ' ').trim().slice(0, 48)
+        }
+      } else if (!rec.terminalId && rec.sessionId) {
+        this.orca.log(`[${rec.title}] Unable to read transcript for session ${rec.sessionId}`)
       }
 
       const detection = classifyFailure({

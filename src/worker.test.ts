@@ -4,7 +4,11 @@
 
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import { classifyFailure, parseFallbackChain, sanitizeHandoffExcerpt } from './detector'
-import type { RecoveryBackend } from './orca-cli'
+import {
+  extractOrcaSessionIdFromPaneKey,
+  parseAgentReadJson,
+  type RecoveryBackend
+} from './orca-cli'
 import * as main from './worker'
 
 test('classifies Gemini safety filters, API disconnects, quota walls, and ignores normal replies', () => {
@@ -454,6 +458,152 @@ test('enriches generic agent titles from live listAgents and escalates on send_e
   assert.equal(orig?.workspaceName, '安全环境开发工作流')
   assert.equal(snap.language, 'zh')
 
+  assert.deepEqual(worker.refusals, [])
+  await worker.deactivate()
+})
+
+test('extracts canonical orcaSessionId from structured paneKey and recovers executor/model-not-found banners without false positives', async () => {
+  assert.equal(
+    extractOrcaSessionIdFromPaneKey(
+      'structured-agent-session-56d9d0ba-556b-4047-b126-ab9a60f25845:084a9955-9345-41e1-a6ee-98148f749bdf'
+    ),
+    '56d9d0ba-556b-4047-b126-ab9a60f25845'
+  )
+  assert.equal(extractOrcaSessionIdFromPaneKey('ab0af79d:7515a92f'), undefined)
+
+  // Standalone warning banner as final assistant entry in current turn
+  const errSnap = parseAgentReadJson(
+    {
+      result: {
+        orcaSessionId: '56d9d0ba-556b-4047-b126-ab9a60f25845',
+        agent: 'antigravity',
+        entries: [
+          { kind: 'message', role: 'user', text: '帮我选 3 个仓库做扩充并验证' },
+          { kind: 'message', role: 'assistant', text: '已并行派出 3 个工程子任务' },
+          {
+            kind: 'message',
+            role: 'assistant',
+            text: '⚠ failed to construct executor: unknown model key MODEL_PLACEHOLDER_M532: model not found'
+          }
+        ]
+      }
+    },
+    '56d9d0ba-556b-4047-b126-ab9a60f25845'
+  )
+  assert.equal(errSnap.hasErrorEntry, true)
+  const errDet = classifyFailure({
+    tailText: errSnap.tailText,
+    outcome: 'success',
+    fromErrorFrame: errSnap.hasErrorEntry
+  })
+  assert.equal(errDet.category, 'api_error')
+  assert.equal(errDet.reason, 'executor_or_model_error')
+
+  // Later turn where user asks what the error means and assistant gives a long normal explanation -> MUST NOT trigger
+  const explainSnap = parseAgentReadJson(
+    {
+      result: {
+        orcaSessionId: '56d9d0ba-556b-4047-b126-ab9a60f25845',
+        agent: 'antigravity',
+        entries: [
+          {
+            kind: 'message',
+            role: 'assistant',
+            text: '⚠ failed to construct executor: unknown model key MODEL_PLACEHOLDER_M532: model not found'
+          },
+          { kind: 'message', role: 'user', text: '报错了 这个报错什么意思' },
+          {
+            kind: 'message',
+            role: 'assistant',
+            text:
+              '这个报错 unknown model key MODEL_PLACEHOLDER_M532: model not found 是平台端子 Agent 执行器的模型路由错误，不是代码或服务器的问题。好消息是所有核心代码已经成功落盘，没有任何文件丢失，也没有残留异常容器。接下来我们可以直接继续核对各仓库剩余模块并补全交付文档。'.repeat(
+                3
+              )
+          }
+        ]
+      }
+    },
+    '56d9d0ba-556b-4047-b126-ab9a60f25845'
+  )
+  assert.equal(explainSnap.hasErrorEntry, false)
+  const explainDet = classifyFailure({
+    tailText: explainSnap.tailText,
+    outcome: 'success',
+    fromErrorFrame: explainSnap.hasErrorEntry
+  })
+  assert.equal(explainDet.category, 'none')
+
+  // End-to-end worker test: event carries provider UUID dd0cdaca-..., paneKey carries canonical 56d9d0ba-...
+  let now = 3_000_000
+  const readCalls: string[] = []
+  const sentTo: Array<{ sessionId: string; text: string }> = []
+
+  const backend: RecoveryBackend = {
+    async listAgents() {
+      return []
+    },
+    async readTranscript(sessionId) {
+      readCalls.push(sessionId)
+      if (sessionId !== '56d9d0ba-556b-4047-b126-ab9a60f25845') return null
+      return errSnap
+    },
+    async sendToChatSession(sessionId, text) {
+      sentTo.push({ sessionId, text })
+      return true
+    },
+    async launchSession() {
+      return {}
+    }
+  }
+
+  const host = mockHost({
+    capabilities: [
+      'storage:own',
+      'settings:own',
+      'notifications:show',
+      'agent:read',
+      'terminal:read',
+      'terminal:send',
+      'workspace:read'
+    ],
+    settings: { backoffSeconds: '0' },
+    results: {
+      'notifications.show': { delivered: true },
+      'statusBar.update': { ok: true }
+    }
+  })
+
+  let runtime: ReturnType<typeof main.createWorkerRuntime> | null = null
+  const worker = await mountWorker(
+    {
+      default(orca) {
+        runtime = main.createWorkerRuntime(orca, {
+          backend,
+          now: () => now,
+          sleep: async () => {}
+        })
+      },
+      deactivate() {
+        runtime?.dispose()
+      }
+    },
+    { host }
+  )
+
+  const res = await runtime!.engine.handleAgentStatus({
+    workspaceId: 'identity:wt2:local:ec1848b6-f0c3-4934-a1b3-97ae520a7290',
+    paneKey: 'structured-agent-session-56d9d0ba-556b-4047-b126-ab9a60f25845:084a9955-9345-41e1-a6ee-98148f749bdf',
+    sessionId: 'dd0cdaca-4759-40f1-8c8c-647109b4df07',
+    title: 'antigravity',
+    state: 'done',
+    mainAgent: { state: 'done', outcome: 'success', stateStartedAt: now },
+    receivedAt: now
+  })
+
+  assert.equal(res.action, 'retried_in_place')
+  assert.deepEqual(readCalls, ['56d9d0ba-556b-4047-b126-ab9a60f25845'])
+  assert.equal(sentTo.length, 1)
+  assert.equal(sentTo[0].sessionId, '56d9d0ba-556b-4047-b126-ab9a60f25845')
   assert.deepEqual(worker.refusals, [])
   await worker.deactivate()
 })

@@ -102,6 +102,20 @@ export function normalizeSessionTarget(sessionId: string): string {
   return sessionId.startsWith('orca_session_id:') ? sessionId : `orca_session_id:${sessionId}`
 }
 
+/**
+ * Extract the canonical Orca session ID from a structured chat paneKey such as
+ * `structured-agent-session-56d9d0ba-556b-4047-b126-ab9a60f25845:<tabId>`.
+ * In `agent.status.changed`, `event.sessionId` can be the provider's internal
+ * conversation ID rather than Orca's `orcaSessionId`.
+ */
+export function extractOrcaSessionIdFromPaneKey(paneKey?: string): string | undefined {
+  if (!paneKey) return undefined
+  const m = /^structured-agent-session-([^:]+)(?::|$)/.exec(paneKey.trim())
+  return m?.[1]?.trim() || undefined
+}
+
+const STANDALONE_WARNING_PREFIX = /^\s*(?:⚠\uFE0F?|❌|Error:|APIError:|Failed to )/i
+
 export function parseAgentReadJson(raw: unknown, fallbackId: string): TranscriptSnapshot {
   const root = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>
   const res = (root.result && typeof root.result === 'object' ? root.result : root) as Record<string, unknown>
@@ -110,8 +124,6 @@ export function parseAgentReadJson(raw: unknown, fallbackId: string): Transcript
   const entries: TranscriptEntry[] = []
   let firstUserTask: string | undefined
   let recentProgress: string | undefined
-  let hasErrorEntry = false
-  const tailParts: string[] = []
 
   for (const item of rawEntries) {
     if (!item || typeof item !== 'object') continue
@@ -135,14 +147,40 @@ export function parseAgentReadJson(raw: unknown, fallbackId: string): Transcript
     if (role === 'assistant' && text && text.trim()) {
       recentProgress = text.trim()
     }
-    if (kind === 'error' || role === 'system' || err) {
-      hasErrorEntry = true
-    }
   }
 
-  for (const e of entries.slice(-4)) {
+  // Only inspect entries AFTER the latest user message so earlier resolved errors
+  // cannot re-trigger once the user has moved on.
+  let lastUserIdx = -1
+  for (let i = entries.length - 1; i >= 0; i--) {
+    if (entries[i]?.role === 'user') {
+      lastUserIdx = i
+      break
+    }
+  }
+  const currentTurn = lastUserIdx >= 0 ? entries.slice(lastUserIdx + 1) : entries.slice(-4)
+  const nonUserTurn = currentTurn.filter((e) => e.role !== 'user')
+
+  let hasErrorEntry = false
+  const tailParts: string[] = []
+
+  for (const e of nonUserTurn.slice(-4)) {
+    if (e.kind === 'error' || e.role === 'system' || e.error) {
+      hasErrorEntry = true
+    }
     if (e.error) tailParts.push(e.error)
-    if (e.text && e.role !== 'user') tailParts.push(e.text)
+    if (e.text) tailParts.push(e.text)
+  }
+
+  // Standalone short warning/error banner as the final message (e.g.
+  // "⚠ failed to construct executor: unknown model key MODEL_PLACEHOLDER_M532: model not found")
+  const lastTextEntry = [...nonUserTurn].reverse().find((e) => e.text && e.text.trim().length > 0)
+  if (
+    lastTextEntry?.text &&
+    lastTextEntry.text.trim().length <= 600 &&
+    STANDALONE_WARNING_PREFIX.test(lastTextEntry.text)
+  ) {
+    hasErrorEntry = true
   }
 
   return {
@@ -204,24 +242,30 @@ export function createCliRecoveryBackend(getConfiguredPath: () => string): Recov
     async sendToChatSession(sessionId: string, text: string): Promise<boolean> {
       const cli = resolveOrcaCliPath(getConfiguredPath())
       await runOrcaJson(cli, [
-        'terminal',
+        'orchestration',
         'send',
-        '--terminal',
+        '--from',
+        'plugin:agent-auto-recover',
+        '--to',
         normalizeSessionTarget(sessionId),
-        '--text',
-        text,
-        '--enter'
+        '--type',
+        'dispatch',
+        '--subject',
+        'Agent Auto-Recover',
+        '--body',
+        text
       ])
       return true
     },
 
     async launchSession(opts): Promise<{ sessionId?: string; terminalId?: string }> {
       const cli = resolveOrcaCliPath(getConfiguredPath())
-      const worktreeSelector = opts.workspaceId.includes(':')
-        ? opts.workspaceId.startsWith('id:') || opts.workspaceId.startsWith('folder:')
-          ? opts.workspaceId
-          : `id:${opts.workspaceId}`
-        : opts.workspaceId
+      const ALREADY_PREFIXED = /^(?:id|identity|folder|name|branch|issue|path):/
+      const worktreeSelector = ALREADY_PREFIXED.test(opts.workspaceId)
+        ? opts.workspaceId
+        : opts.workspaceId.includes('::')
+          ? `id:${opts.workspaceId}`
+          : opts.workspaceId
 
       const args = [
         'agent',
