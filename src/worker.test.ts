@@ -11,6 +11,7 @@ import {
 } from './detector'
 import {
   extractOrcaSessionIdFromPaneKey,
+  isStandaloneErrorBanner,
   parseAgentLaunchJson,
   parseAgentReadJson,
   type RecoveryBackend
@@ -888,4 +889,81 @@ test('never restarts user-closed chats or bot targets, respects mid-sleep mute/p
 
   assert.deepEqual(worker.refusals, [])
   await worker.deactivate()
+})
+
+test('catches unseen standalone warning banners structurally without keyword whitelisting and ignores advisory markdown replies', () => {
+  // Exact real-world error missed by keyword whitelist
+  const netSnap = parseAgentReadJson(
+    {
+      result: {
+        orcaSessionId: 'sess-net-1',
+        agent: 'antigravity',
+        entries: [
+          { kind: 'message', role: 'user', text: '继续执行巡检' },
+          {
+            kind: 'message',
+            role: 'assistant',
+            text: '⚠ There was a network issue connecting to the server, please try again.'
+          }
+        ]
+      }
+    },
+    'sess-net-1'
+  )
+  assert.equal(netSnap.hasErrorEntry, true)
+  const netDet = classifyFailure({
+    tailText: netSnap.tailText,
+    outcome: 'success',
+    fromErrorFrame: netSnap.hasErrorEntry
+  })
+  assert.equal(netDet.category, 'api_error')
+
+  // Brand-new unseen warning wording containing ZERO whitelisted keywords
+  const unseenSnap = parseAgentReadJson(
+    {
+      result: {
+        orcaSessionId: 'sess-unseen-1',
+        agent: 'antigravity',
+        entries: [
+          { kind: 'message', role: 'user', text: 'Run build' },
+          {
+            kind: 'message',
+            role: 'assistant',
+            text: '⚠ Upstream gateway hiccuped (code Z-999).'
+          }
+        ]
+      }
+    },
+    'sess-unseen-1'
+  )
+  assert.equal(unseenSnap.hasErrorEntry, true)
+  const unseenDet = classifyFailure({
+    tailText: unseenSnap.tailText,
+    outcome: 'success',
+    fromErrorFrame: unseenSnap.hasErrorEntry
+  })
+  assert.equal(unseenDet.category, 'api_error')
+  assert.equal(unseenDet.reason, 'runtime_error_frame')
+
+  // Short unprefixed generic retry error -> caught
+  const shortGeneric = classifyFailure({
+    tailText: 'Something went wrong, please try again.',
+    outcome: 'done'
+  })
+  assert.equal(shortGeneric.category, 'api_error')
+  assert.equal(shortGeneric.reason, 'generic_retry_prompt')
+
+  // Benign advisory note or multi-section markdown starting with ⚠ must NOT trigger
+  assert.equal(isStandaloneErrorBanner('⚠ 注意：请勿删除 /opt/data 目录。'), false)
+  assert.equal(
+    isStandaloneErrorBanner('⚠ Warning summary\n\n### Details\nEverything completed normally.'),
+    false
+  )
+  const longBenign = classifyFailure({
+    tailText:
+      '如果你在客户端里看到 please try again 提示，通常只是网络抖动。'.repeat(12),
+    outcome: 'success',
+    fromErrorFrame: false
+  })
+  assert.equal(longBenign.category, 'none')
 })

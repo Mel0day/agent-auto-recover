@@ -115,6 +115,23 @@ export function extractOrcaSessionIdFromPaneKey(paneKey?: string): string | unde
 }
 
 const STANDALONE_WARNING_PREFIX = /^\s*(?:⚠\uFE0F?|❌|Error:|API\s*Error:|Failed to )/i
+const ADVISORY_ONLY_PREFIX = /^\s*⚠\uFE0F?\s*(?:注意|提示|提醒|Note|Tip|Reminder)\s*[:：]/i
+
+/**
+ * Structural check for standalone runtime/provider error banners such as
+ * "⚠ There was a network issue connecting to the server, please try again."
+ * without relying on an English/Chinese keyword whitelist after the banner icon.
+ */
+export function isStandaloneErrorBanner(raw?: string): boolean {
+  const text = (raw ?? '').trim()
+  if (!text || text.length > 480) return false
+  if (!STANDALONE_WARNING_PREFIX.test(text)) return false
+  if (ADVISORY_ONLY_PREFIX.test(text)) return false
+  // Multi-section Markdown replies or code fences are normal assistant output, not error banners
+  if (/```|^#{1,6}\s/m.test(text)) return false
+  const nonEmptyLines = text.split(/\r?\n/).filter((l) => l.trim().length > 0)
+  return nonEmptyLines.length <= 4
+}
 
 function stripOrcaSessionPrefix(raw?: unknown): string | undefined {
   if (typeof raw !== 'string') return undefined
@@ -210,7 +227,7 @@ export function parseAgentReadJson(raw: unknown, fallbackId: string): Transcript
   const tailParts: string[] = []
 
   for (const e of nonUserTurn.slice(-4)) {
-    if (e.kind === 'error' || e.role === 'system' || e.error) {
+    if (e.kind === 'error' || e.error) {
       hasErrorEntry = true
     }
     if (e.error) tailParts.push(e.error)
@@ -218,13 +235,10 @@ export function parseAgentReadJson(raw: unknown, fallbackId: string): Transcript
   }
 
   // Standalone short warning/error banner as the final message (e.g.
+  // "⚠ There was a network issue connecting to the server, please try again." or
   // "⚠ failed to construct executor: unknown model key MODEL_PLACEHOLDER_M532: model not found")
   const lastTextEntry = [...nonUserTurn].reverse().find((e) => e.text && e.text.trim().length > 0)
-  if (
-    lastTextEntry?.text &&
-    lastTextEntry.text.trim().length <= 600 &&
-    STANDALONE_WARNING_PREFIX.test(lastTextEntry.text)
-  ) {
+  if (isStandaloneErrorBanner(lastTextEntry?.text)) {
     hasErrorEntry = true
   }
 

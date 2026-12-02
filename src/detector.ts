@@ -113,7 +113,14 @@ const API_ERROR_RULES: PatternRule[] = [
     category: 'api_error',
     reason: 'network_stream_disconnect',
     regex:
-      /ECONNRESET|ETIMEDOUT|EPIPE|ECONNREFUSED|ENOTFOUND|socket hang up|Socket closed by remote peer|stream disconnected|unexpected EOF|TLS handshake timeout|request timed out|connection reset by peer|fetch failed|network error|Premature close|terminated unexpectedly/i
+      /ECONNRESET|ETIMEDOUT|EPIPE|ECONNREFUSED|ENOTFOUND|socket hang up|Socket closed by remote peer|stream disconnected|unexpected EOF|TLS handshake timeout|request timed out|connection reset by peer|fetch failed|network (?:error|issue)|connecting to the server|Premature close|terminated unexpectedly/i
+  },
+  {
+    category: 'api_error',
+    reason: 'generic_retry_prompt',
+    regex:
+      /something went wrong|an? (?:unexpected|unknown|internal|temporary) error occurred|please try again|try again later|请求失败|请稍后重试|请重试|网络(?:异常|错误|中断)|连接(?:服务器)?失败/i,
+    requireErrorContext: true
   },
   {
     category: 'api_error',
@@ -223,6 +230,11 @@ export function classifyFailure(opts: {
   for (const rule of [...API_ERROR_RULES, ...customRules.filter((r) => r.category === 'api_error')]) {
     const m = rule.regex.exec(scanText)
     if (m) {
+      if (rule.requireErrorContext) {
+        const hasShortContext =
+          outcomeFailed || Boolean(opts.fromErrorFrame) || normalized.length <= 320
+        if (!hasShortContext) continue
+      }
       const nearEnd = m.index >= scanText.length - 360
       if (outcomeFailed || opts.fromErrorFrame || (!outcomeSucceeded && nearEnd) || (normalized.length < 400 && nearEnd)) {
         return {
@@ -234,7 +246,18 @@ export function classifyFailure(opts: {
     }
   }
 
-  // 4. Structured Orca failure outcome with silent/empty response (e.g. abrupt API drop)
+  // 4. Keyword-free structural error catch-all:
+  // Any verified error frame (kind="error", non-empty error field, or standalone short
+  // ⚠ / ❌ / Error: / API Error: banner) automatically recovers regardless of exact wording.
+  if (opts.fromErrorFrame && normalized.length > 0) {
+    return {
+      category: 'api_error',
+      reason: 'runtime_error_frame',
+      matchedSnippet: focus.slice(-140)
+    }
+  }
+
+  // 5. Structured Orca failure outcome with silent/empty response (e.g. abrupt API drop)
   if (outcomeFailed) {
     return {
       category: 'api_error',
